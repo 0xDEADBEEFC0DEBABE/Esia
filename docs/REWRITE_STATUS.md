@@ -279,6 +279,11 @@ set up (2026-11-30, [THREADING.md](THREADING.md)).
   two through `esia::DrawQueue`, the same pixels on all seven; `esia_csharp_check`: the C# queue against C.
 * ctest 55 / 55 (Debug, clang-cl, every Windows backend, the C# check on); MSVC `/W4 /WX`; the GNU flags on every
   changed C++ file; the C files as C99, the header as C89.
+* CI on the branch (Linux, Windows, macOS, by hand): green on fcc3874. Its first runs found what the fast local GPU
+  never showed - `Commit()` had not put a thread into explicit commits, a slow call (a glyph's first rasterization on
+  WARP, llvmpipe, a debug build) counted as a pause, one long tick raised the automatic mode's pause, and `make_shared`
+  broke the MinGW link - all fixed; the queue tests then passed 48 times in 16 parallel instances here.
+* Not run yet: the Threads workflow (ThreadSanitizer) - it runs on a pull request or by hand once it is on `main`.
 
 ### Not done
 
