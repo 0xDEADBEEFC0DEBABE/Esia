@@ -167,8 +167,11 @@ live chart, a progress ring, buttons that light up under the mouse (`--screensho
 
 * `esia_c_api_tests` (`tests/c_api/test_c_api.cpp`): the scene of `tests/c_api/scene.c` (C99, through the shared
   library) and the same scene through the C++ Painter (Esia's static libraries in the test) give the same draw lists
-  byte for byte on three frames (`DrawList::ContentHash`), and the same pixels on every backend the machine runs
-  (headless devices, read back). Also: errors and `NULL` handles, and structs from an older header (a shorter `size`).
+  byte for byte on three frames (`DrawList::ContentHash`). Also: errors and `NULL` handles, structs from an older
+  header (a shorter `size`), the automatic backend.
+* `esia_c_api_render_<backend>`: the same pixels, rendered through the C API and through the C++ API on that backend's
+  headless device and read back (one test per backend, so that CI leaves out what a runner cannot run; the test
+  executable without `ESIA_C_API_BACKEND` compares every backend the machine runs).
 * `esia_c_api_hashes` (`tests/c_api/hashes.c`): a C program on the library printing the scene's hashes.
 * `esia_csharp_check` (CMake option `ESIA_DOTNET_TESTS`, needs the dotnet SDK): `tests/csharp/EsiaCheck` draws the scene
   through the C# bindings and must print the same lines - every struct, enum and call of the bindings reaches the

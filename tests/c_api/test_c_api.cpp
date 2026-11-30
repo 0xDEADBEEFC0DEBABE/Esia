@@ -16,6 +16,7 @@
 #include <cinttypes>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -322,12 +323,15 @@ ESIA_TEST(CApi, VersionedStructs)
 
 ESIA_TEST(CApi, RendersAsCpp)
 {
-    // every backend this machine runs: the C API's device, renderer and readback give the C++ API's pixels
+    // The C API's device, renderer and readback give the C++ API's pixels: on the backend ESIA_C_API_BACKEND names
+    // (ctest: esia_c_api_render_<backend>, one test each, so CI leaves out what its runners cannot run), on none for
+    // "none" (esia_c_api_tests), on every one this machine runs when it is not set.
+    const char* only = std::getenv("ESIA_C_API_BACKEND");
     rhi::RegisterBuiltinBackends();
     int compared = 0;
     for (int32_t i = 0; const char* name = esia_backend_name(i); ++i)
     {
-        if (std::strcmp(name, "null") == 0)
+        if (std::strcmp(name, "null") == 0 || (only && *only && std::strcmp(only, name) != 0))
             continue;
         esia_headless_desc hd;
         esia_headless_desc_init(&hd);
