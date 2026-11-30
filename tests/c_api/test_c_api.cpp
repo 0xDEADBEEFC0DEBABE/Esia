@@ -534,6 +534,13 @@ ESIA_TEST(CApi, RendersAsCppDrawQueue)
             ESIA_CHECK(esia_device_read_pixels(cDevice, cTarget, 0, 0, 320, 240, cPixels.data(), cPixels.size()) == ESIA_TRUE);
             ESIA_CHECK(h.device->ReadPixels(h.target, rhi::IRect{0, 0, 320, 240}, cppPixels));
             ESIA_CHECK(cPixels == cppPixels);
+            // and both threads' drawing shows - drawn before the first frame - over the background (20, 20, 26): inside
+            // each thread's filled card (30, 42, 58), clear of what is drawn on it
+            for (const int y : {100, 212})
+            {
+                const std::uint8_t* px = &cPixels[((std::size_t)y * 320 + 20) * 4];
+                ESIA_CHECK(px[0] >= 26 && px[0] <= 34 && px[1] >= 38 && px[1] <= 46 && px[2] >= 54 && px[2] <= 62);
+            }
             std::printf("  %s (%s): draw queue pixels %s, hash %016" PRIx64 "\n", name, esia_device_adapter(cDevice),
                         cPixels == cppPixels ? "equal" : "DIFFER", PixelHash(cPixels));
         }
