@@ -2,16 +2,20 @@
 // that use them have been rendered on another.
 //
 // A *batch* is what one thread draws between two batch starts. While a batch is open on a thread, every glyph atlas
-// lookup made there pins the atlas generation it returns slots from (text::GlyphAtlas), so those pages are neither
-// rewound nor destroyed. Where the batch ends, its pins are either released - the lists it drew have been rendered: the
+// lookup made there pins the atlas generation it returns slots from (text::GlyphAtlas), and the text system pins the
+// generations it reuses placed glyphs of, so those pages are neither rewound nor destroyed. Where the batch ends, its pins are either released - the lists it drew have been rendered: the
 // frame contract every single-thread program keeps (NewFrame, draw, Render, NewFrame) - or handed over as a *Lease*,
 // which the thread that renders those lists releases afterwards.
 //
 // Nothing here has to be called by hand in the usual cases:
 //   * a TextSystem's NewFrame on a thread is that thread's batch start (it ends the thread's previous batch, releasing
-//     its pins: the previous frame was rendered);
+//     its pins: the previous frame was rendered - but for the pins of what is still current, an atlas generation
+//     nothing starts over, which stay rather than go and come back every frame);
 //   * a DrawQueue begins, ends and hands over the batches of the threads drawing through it.
 // BeginThreadBatch / EndThreadBatch are for programs that hand lists between threads themselves.
+//
+// A thread that ends with its batch open (a pool thread that drew and went away) loses nothing and leaks nothing: its
+// pins are released by the next batch start on any thread once it has ended (at most twice a second).
 #pragma once
 #include "esia/base/config.hpp"
 #include <cstdint>
@@ -24,6 +28,13 @@ namespace esia
     {
     public:
         virtual void Unpin(void* item) = 0;
+        // Whether the calling thread's pin of `item` may stay into its next batch (BeginThreadBatch): true for what that
+        // thread will most likely pin again at once - an atlas's current generation while nothing starts it over.
+        virtual bool KeepPin(void* item)
+        {
+            (void)item;
+            return false;
+        }
 
     protected:
         ~PinOwner() = default;
@@ -57,14 +68,32 @@ namespace esia
         std::vector<Pin> pins_;
     };
 
-    // Begins a batch on the calling thread. A batch already open there ends first and its pins are released.
-    ESIA_API void BeginThreadBatch();
+    // Begins a batch on the calling thread. A batch already open there ends first and its pins are released, but for
+    // those their owners keep (PinOwner::KeepPin), which stay pinned in the new batch; `keep` false releases them all.
+    ESIA_API void BeginThreadBatch(bool keep = true);
     // Ends the calling thread's batch: its pins as a lease (empty when no batch was open). Until the next
     // BeginThreadBatch, lookups on this thread pin nothing - as in a program that never begins batches.
     ESIA_API Lease EndThreadBatch();
-    ESIA_API bool InThreadBatch();
+    namespace batch_state
+    {
+        extern thread_local bool open;              // (lease.cpp keeps them: read inline on every text call)
+        extern thread_local std::uint64_t epoch;    // changes at every batch start and end of the thread
+    }
+    inline bool InThreadBatch() { return batch_state::open; }
+    // Names the calling thread's current batch: what was pinned in a batch with another epoch is not pinned now.
+    inline std::uint64_t ThreadBatchEpoch() { return batch_state::epoch; }
 
     // For pinnable objects (text::GlyphAtlas): pins `item` of `owner` in the calling thread's batch, once per batch -
     // true when it was pinned now (the owner counts it), false when the batch holds it already or no batch is open.
     ESIA_API bool PinInThreadBatch(PinOwner* owner, void* item);
+    // Whether the calling thread's open batch holds a pin of `item` of `owner` (pinned in it, or kept from the last).
+    ESIA_API bool ThreadBatchHolds(const PinOwner* owner, const void* item);
+
+    // A token naming the calling thread, never reused; and whether the thread a token names still runs (per-thread state
+    // of a thread that ended can be reused: the text system's).
+    ESIA_API std::uint64_t CurrentThreadToken();
+    ESIA_API bool ThreadAlive(std::uint64_t token);
+    // Releases the pins of the threads that ended with their batch open, now (batch starts do it by themselves, at most
+    // twice a second): a host that wants it at a time of its choosing, tests.
+    ESIA_API void SweepEndedThreads();
 }

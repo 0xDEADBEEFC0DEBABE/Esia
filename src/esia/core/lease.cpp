@@ -1,29 +1,178 @@
 // Esia - thread batches and leases (include/esia/core/lease.hpp).
+//
+// Each thread that opens a batch gets a record: its pins and whether it still runs. The thread-local pointer to it is
+// trivially destructible - nothing of Esia's runs at thread exit through C++ - and the records live in a registry, so
+// that the pins of a thread that ended with its batch open are released by the next thread that starts a batch (the
+// sweep), and text systems can tell their per-thread state of an ended thread (ThreadAlive) and reuse it.
+//   * Windows: a SYNCHRONIZE handle of the thread, signaled once it has ended.
+//   * Elsewhere: a pthread key whose destructor marks the record (the key is deleted when the library goes, so an
+//     unloaded library leaves no destructor behind).
 #include "esia/core/lease.hpp"
+#include <algorithm>
+#include <cstddef>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <mutex>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 namespace esia
 {
+    namespace batch_state
+    {
+        thread_local bool open = false;
+        thread_local std::uint64_t epoch = 1;
+    }
+
     namespace
     {
-        // The calling thread's batch. Trivially destructible on purpose: nothing runs at thread exit, so a library
-        // unloaded while threads live (a DLL loaded at run time) leaves no destructor behind. A thread that exits with
-        // its batch open keeps what it pinned (memory, never a wrong glyph).
-        constexpr int kMaxThreadPins = 64;
-        struct ThreadBatch
+        struct ThreadRecord
         {
-            bool open;
-            int count;
-            Lease::Pin pins[kMaxThreadPins];
+            std::uint64_t token = 0;
+            std::atomic<bool> exited{false};
+            bool open = false;   // (the owning thread's)
+            std::vector<Lease::Pin> pins;
+#if defined(_WIN32)
+            HANDLE handle = nullptr;
+#endif
         };
-        thread_local ThreadBatch tBatch;
+
+        thread_local ThreadRecord* tRecord = nullptr;
+
+        struct Registry
+        {
+            std::mutex mutex;
+            std::vector<ThreadRecord*> records;
+            std::uint64_t nextToken = 1;
+            std::atomic<std::int64_t> lastSweep{0};
+#if !defined(_WIN32)
+            pthread_key_t key{};
+            bool keyMade = false;
+#endif
+        };
+
+#if !defined(_WIN32)
+        void OnThreadExit(void* record)
+        {
+            if (record)
+                static_cast<ThreadRecord*>(record)->exited.store(true, std::memory_order_release);
+        }
+
+        // deletes the key when the library goes: threads ending later call nothing of an unloaded library
+        struct KeyOwner
+        {
+            Registry* r = nullptr;
+            ~KeyOwner()
+            {
+                if (r && r->keyMade)
+                {
+                    pthread_key_delete(r->key);
+                    r->keyMade = false;
+                }
+            }
+        };
+#endif
+
+        Registry& Reg()
+        {
+            // never destroyed: threads may still end after static destructors ran
+            static Registry* const r = [] {
+                auto* reg = new Registry();
+#if !defined(_WIN32)
+                reg->keyMade = pthread_key_create(&reg->key, &OnThreadExit) == 0;
+#endif
+                return reg;
+            }();
+#if !defined(_WIN32)
+            static KeyOwner owner{r};
+#endif
+            return *r;
+        }
 
         void ReleasePins(const Lease::Pin* pins, std::size_t n)
         {
             for (std::size_t i = 0; i < n; ++i)
                 if (pins[i].owner)
                     pins[i].owner->Unpin(pins[i].item);
+        }
+
+        bool Ended(ThreadRecord& r)
+        {
+#if defined(_WIN32)
+            return r.handle && WaitForSingleObject(r.handle, 0) == WAIT_OBJECT_0;
+#else
+            return r.exited.load(std::memory_order_acquire);
+#endif
+        }
+
+        // The records of threads that ended: their pins go (what they drew can no longer be waiting for a Render that
+        // needs it - their batch never ended), the records too.
+        void SweepNow()
+        {
+            Registry& reg = Reg();
+            std::vector<ThreadRecord*> ended;
+            {
+                std::lock_guard<std::mutex> lock(reg.mutex);
+                for (ThreadRecord* r : reg.records)
+                    if (r != tRecord && Ended(*r))
+                        ended.push_back(r);
+                for (ThreadRecord* r : ended)
+                    reg.records.erase(std::find(reg.records.begin(), reg.records.end(), r));
+            }
+            for (ThreadRecord* r : ended)
+            {
+                ReleasePins(r->pins.data(), r->pins.size());
+#if defined(_WIN32)
+                CloseHandle(r->handle);
+#endif
+                delete r;
+            }
+        }
+
+        // ... at most twice a second, from batch starts
+        void Sweep()
+        {
+            thread_local unsigned calls = 0;
+            if ((++calls & 63u) != 1u)
+                return;   // (a thread's first batch start, then every 64th: a clock read is not free)
+            Registry& reg = Reg();
+            const std::int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            std::int64_t last = reg.lastSweep.load(std::memory_order_relaxed);
+            if (now - last < 500 || !reg.lastSweep.compare_exchange_strong(last, now, std::memory_order_relaxed))
+                return;
+            SweepNow();
+        }
+
+        ThreadRecord& Record()
+        {
+            if (tRecord)
+                return *tRecord;
+            Registry& reg = Reg();
+            auto* r = new ThreadRecord();
+#if defined(_WIN32)
+            r->handle = OpenThread(SYNCHRONIZE, FALSE, GetCurrentThreadId());
+#else
+            if (reg.keyMade)
+                pthread_setspecific(reg.key, r);
+#endif
+            {
+                std::lock_guard<std::mutex> lock(reg.mutex);
+                r->token = reg.nextToken++;
+                reg.records.push_back(r);
+            }
+            tRecord = r;
+            return *r;
         }
     }
 
@@ -61,52 +210,80 @@ namespace esia
         other.pins_.clear();
     }
 
-    void BeginThreadBatch()
+    void BeginThreadBatch(bool keep)
     {
-        ThreadBatch& b = tBatch;
-        if (b.open && b.count > 0)
+        ThreadRecord& r = Record();
+        if (r.open && !r.pins.empty())
         {
-            // the previous batch's lists were rendered (the frame contract): its pins go
-            const int n = b.count;
-            b.count = 0;
-            ReleasePins(b.pins, (std::size_t)n);
+            // The previous batch's lists were rendered (the frame contract): its pins go, but for those their owners
+            // keep (an atlas generation still current: most frames release nothing and pin nothing again)
+            std::size_t kept = 0;
+            for (std::size_t i = 0; i < r.pins.size(); ++i)
+                if (keep && r.pins[i].owner && r.pins[i].owner->KeepPin(r.pins[i].item))
+                    std::swap(r.pins[kept++], r.pins[i]);
+            if (kept < r.pins.size())
+            {
+                std::vector<Lease::Pin> go(r.pins.begin() + (std::ptrdiff_t)kept, r.pins.end());
+                r.pins.resize(kept);
+                ReleasePins(go.data(), go.size());
+            }
         }
-        b.open = true;
-        b.count = 0;
+        r.open = true;
+        batch_state::open = true;
+        ++batch_state::epoch;
+        Sweep();
     }
 
     Lease EndThreadBatch()
     {
-        ThreadBatch& b = tBatch;
         Lease l;
-        if (b.open && b.count > 0)
-            ThreadBatchAccess::Pins(l).assign(b.pins, b.pins + b.count);
-        b.open = false;
-        b.count = 0;
+        ThreadRecord* r = tRecord;
+        if (!r)
+            return l;
+        if (r->open && !r->pins.empty())
+            ThreadBatchAccess::Pins(l).swap(r->pins);
+        r->open = false;
+        batch_state::open = false;
+        ++batch_state::epoch;
         return l;
     }
 
-    bool InThreadBatch() { return tBatch.open; }
-
     bool PinInThreadBatch(PinOwner* owner, void* item)
     {
-        {
-            ThreadBatch& b = tBatch;
-            if (!b.open)
+        ThreadRecord* r = tRecord;
+        if (!r || !r->open)
+            return false;
+        for (const Lease::Pin& p : r->pins)
+            if (p.owner == owner && p.item == item)
                 return false;
-            for (int i = 0; i < b.count; ++i)
-                if (b.pins[i].owner == owner && b.pins[i].item == item)
-                    return false;
-            if (b.count == kMaxThreadPins)
-            {
-                // more atlas generations than any drawing touches: pinned without a record (held until exit)
-                static std::atomic<bool> warned{false};
-                if (!warned.exchange(true))
-                    std::fprintf(stderr, "esia: a thread batch pinned more than %d atlas generations\n", kMaxThreadPins);
+        r->pins.push_back(Lease::Pin{owner, item});
+        return true;
+    }
+
+    bool ThreadBatchHolds(const PinOwner* owner, const void* item)
+    {
+        const ThreadRecord* r = tRecord;
+        if (!r || !r->open)
+            return false;
+        for (const Lease::Pin& p : r->pins)
+            if (p.owner == owner && p.item == item)
                 return true;
-            }
-            b.pins[b.count++] = Lease::Pin{owner, item};
+        return false;
+    }
+
+    std::uint64_t CurrentThreadToken() { return Record().token; }
+
+    void SweepEndedThreads() { SweepNow(); }
+
+    bool ThreadAlive(std::uint64_t token)
+    {
+        if (tRecord && tRecord->token == token)
             return true;
-        }
+        Registry& reg = Reg();
+        std::lock_guard<std::mutex> lock(reg.mutex);
+        for (ThreadRecord* r : reg.records)
+            if (r->token == token)
+                return !Ended(*r);
+        return false;   // swept: it ended
     }
 }

@@ -16,6 +16,10 @@ namespace esia::text
         TextureRegistry* textures = nullptr;
         bool alive = true;
         std::vector<Generation*> frozen;   // switched away from, still pinned (each leaves with its last pin)
+        // the next BeginFrame starts over: the last frame needed overflow pages, or StartOver asked (set and read
+        // without the lock too: BeginFrame's check, KeepPin)
+        std::atomic<bool> overflow{false};
+        std::atomic<bool> startOver{false};
     };
 
     struct GlyphAtlas::Generation final : PinOwner
@@ -29,8 +33,8 @@ namespace esia::text
         std::shared_ptr<Shared> shared;
         std::vector<Page> pages;
         std::unordered_map<std::uint64_t, GlyphSlot, IntHash> glyphs;
-        int pins = 0;          // under shared->mutex
-        bool frozen = false;   // switched away from: nothing goes in any more, it goes with its last pin
+        int pins = 0;                      // under shared->mutex
+        std::atomic<bool> frozen{false};   // switched away from: nothing goes in any more, it goes with its last pin
         TextureFormat format = TextureFormat::Alpha8;
         std::uint32_t flags = TextureFlags_None;
 
@@ -42,10 +46,18 @@ namespace esia::text
             pages.clear();
         }
 
+        // A thread's pin stays into its next batch while this is the current generation and nothing will start it over
+        // at that batch's start (then the pin goes, and the start-over is done in place when nothing else pins it)
+        bool KeepPin(void*) override
+        {
+            return !frozen.load(std::memory_order_acquire) && !shared->overflow.load(std::memory_order_relaxed) &&
+                   !shared->startOver.load(std::memory_order_relaxed);
+        }
+
         void Unpin(void*) override
         {
             std::unique_lock<std::mutex> lock(shared->mutex);
-            if (--pins > 0 || !frozen)
+            if (--pins > 0 || !frozen.load(std::memory_order_relaxed))
                 return;
             // the last pin of a frozen generation (or of one whose atlas is gone): its pages and slots go
             if (shared->alive)
@@ -85,7 +97,7 @@ namespace esia::text
         {
             g->DestroyPages();
             g->glyphs.clear();
-            g->frozen = true;
+            g->frozen.store(true, std::memory_order_release);
             if (g->pins == 0)
                 delete g;
         }
@@ -130,7 +142,7 @@ namespace esia::text
         }
         else
         {
-            g.frozen = true;
+            g.frozen.store(true, std::memory_order_release);
             shared_->frozen.push_back(&g);
             current_ = new Generation();
             current_->shared = shared_;
@@ -140,9 +152,11 @@ namespace esia::text
         desc_.format = format;
         desc_.flags = flags;
         kind_.store(Kind(format, flags), std::memory_order_relaxed);
-        overflow_ = false;
+        shared_->overflow.store(false, std::memory_order_relaxed);
         resets_.fetch_add(1, std::memory_order_release);
     }
+
+    void GlyphAtlas::StartOver() { shared_->startOver.store(true, std::memory_order_relaxed); }
 
     void GlyphAtlas::Reformat(TextureFormat format, std::uint32_t flags)
     {
@@ -154,9 +168,13 @@ namespace esia::text
 
     void GlyphAtlas::BeginFrame()
     {
-        std::lock_guard<std::mutex> lock(shared_->mutex);
-        const bool startOver = startOver_.exchange(false, std::memory_order_relaxed);
-        if (!overflow_ && !startOver)
+        // most frames: nothing to start over, no lock (read again under it)
+        Shared& s = *shared_;
+        if (!s.overflow.load(std::memory_order_relaxed) && !s.startOver.load(std::memory_order_relaxed))
+            return;
+        std::lock_guard<std::mutex> lock(s.mutex);
+        const bool startOver = s.startOver.exchange(false, std::memory_order_relaxed);
+        if (!s.overflow.load(std::memory_order_relaxed) && !startOver)
             return;
         Switch(desc_.format, desc_.flags);
     }
@@ -210,7 +228,7 @@ namespace esia::text
         if (!p.texture)
             return false;
         if ((int)g.pages.size() >= desc_.maxPages)
-            overflow_ = true;   // keep this frame's glyphs intact; start over at the next BeginFrame
+            shared_->overflow.store(true, std::memory_order_relaxed);   // keep this frame's glyphs intact; start over at the next BeginFrame
         p.shelfX = w;
         p.shelfH = h;
         g.pages.push_back(p);
@@ -271,6 +289,20 @@ namespace esia::text
         }
         Pin(g);
         return &g.glyphs.insert_or_assign(key, slot).first->second;
+    }
+
+    bool GlyphAtlas::PinIfCurrent(int generation, const void*& held) const
+    {
+        // The generation the caller noted, pinned by this thread and still current (a pinned generation is frozen, never
+        // started over in place, so Resets() still being `generation` means it is the current one): nothing to do.
+        if (held && ThreadBatchHolds(static_cast<const Generation*>(held), nullptr) && resets_.load(std::memory_order_acquire) == generation)
+            return true;
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        if (resets_.load(std::memory_order_relaxed) != generation)
+            return false;
+        Pin(*current_);
+        held = current_;
+        return true;
     }
 
     std::size_t GlyphAtlas::GlyphCount() const

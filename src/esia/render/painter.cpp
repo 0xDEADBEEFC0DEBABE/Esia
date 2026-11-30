@@ -454,7 +454,11 @@ namespace esia
         }
     }
 
-    Painter::Painter(DrawList& drawList, const PainterEnv& env) : dl_(&drawList), env_(env), alpha_(env.alpha) {}
+    Painter::Painter(DrawList& drawList, const PainterEnv& env) : dl_(&drawList), env_(env), alpha_(env.alpha)
+    {
+        if (env_.text)
+            env_.text = env_.text->ThreadSystem();   // this thread's own, for every text call of this Painter
+    }
 
     // ------------------------------------------------------------ shapes
     void Painter::Rect(const esia::Rect& r, const Style& s) { EmitShape(fx::ShapeKind::RoundRect, r, s, nullptr); }

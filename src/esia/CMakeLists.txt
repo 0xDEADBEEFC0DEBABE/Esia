@@ -84,6 +84,7 @@ add_library(esia::core ALIAS esia_core)
 
 # ------------------------------------------------------------------ renderer
 add_library(esia_render STATIC
+    render/draw_queue.cpp
     render/painter.cpp
     render/line_kernels.cpp
     render/frame_plan.cpp

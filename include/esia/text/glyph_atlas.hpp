@@ -13,7 +13,9 @@
 // slots from, so that its pages are neither rewound nor destroyed while lists drawn from them may still be rendered.
 // BeginFrame, on the thread whose batch starts, starts over in place when nothing pins the current generation - always
 // the case with one thread, which keeps exactly the behaviour above - and otherwise freezes it and starts a new one on
-// new pages; a frozen generation goes when its last pin does.
+// new pages; a frozen generation goes when its last pin does. A thread's pin of the current generation stays from one
+// of its batches to the next while nothing starts the atlas over (PinOwner::KeepPin): no lock in a frame that adds no
+// glyph.
 #pragma once
 #include "esia/core/lease.hpp"
 #include "esia/core/texture.hpp"
@@ -56,7 +58,7 @@ namespace esia::text
         // StartOver asked for it.
         void BeginFrame();
         // Every glyph goes at the next BeginFrame (what is cached was rasterized another way): the pages are refilled.
-        void StartOver() { startOver_.store(true, std::memory_order_relaxed); }
+        void StartOver();
         // Pages of another kind from now on (grayscale <-> sub-pixel): the pages and every glyph go at once (pinned
         // pages: when unpinned).
         void Reformat(TextureFormat format, std::uint32_t flags);
@@ -69,6 +71,12 @@ namespace esia::text
         // larger than the page) or is of another kind (a color glyph for a coverage atlas ...); sub-pixel pages take
         // 8-bit coverage too, as gray. A glyph another thread added meanwhile under the same key is returned instead.
         const GlyphSlot* Add(std::uint64_t key, const GlyphBitmap& bitmap, const Rect& ink);
+
+        // Pins the current generation in the calling thread's batch when it is still `generation` (Resets()): what a
+        // thread keeps of the slots it found (a front cache) is then valid for its batch. False: it is not any more.
+        // `held`: the caller's note of the generation it pinned (null at first, and again whenever Resets() changes) -
+        // a pin the thread holds already (kept from its last batch) is found through it without the lock.
+        bool PinIfCurrent(int generation, const void*& held) const;
 
         std::size_t GlyphCount() const;
         int PageCount() const;
@@ -88,8 +96,6 @@ namespace esia::text
         std::shared_ptr<Shared> shared_;   // the lock and what generations need of the atlas (they may outlive it)
         Generation* current_ = nullptr;
         std::vector<std::uint8_t> cell_;   // upload scratch: the glyph with its padding cleared
-        bool overflow_ = false;
-        std::atomic<bool> startOver_{false};
         std::atomic<int> resets_{0};
         std::atomic<std::uint32_t> kind_;  // the current generation's format (low byte) and flags (above)
     };
