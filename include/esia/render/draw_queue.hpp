@@ -17,7 +17,8 @@
 // What is automatic, and how to take it over:
 //   * a thread's batch begins with its first call; it is published when the thread's next burst of drawing begins
 //     after a pause (the queue learns the thread's rhythm). Commit() publishes it at once instead - the lowest latency:
-//     call it where a tick's drawing ends - and from then on that thread's batches end only at its Commits;
+//     call it where a tick's drawing ends - and from then on that thread's batches end only at its Commits. A thread
+//     that draws only once, or now and then, commits: its last drawing would wait for its next;
 //   * the render thread's own drawing (a Present hook calling AddText) is drawn in the same frame, like Dear ImGui's
 //     background list;
 //   * the frame's size, pixel density and clock come from the DrawData Compose composes into (SetFrame overrides it);

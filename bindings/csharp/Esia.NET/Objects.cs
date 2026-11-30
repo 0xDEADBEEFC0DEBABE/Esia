@@ -534,7 +534,8 @@ namespace Esia
     /// Drawing published from any thread to the thread that renders: one object for every thread. A thread just draws -
     /// its batch begins with its first call and is published when its next burst of drawing begins after a pause;
     /// <see cref="Commit"/> publishes it at once (the lowest latency), and from then on that thread's batches end only at
-    /// its commits. The render thread draws every thread's latest whole batch until a newer one comes
+    /// its commits; a thread that draws only now and then commits (its last drawing would wait for its next). The render
+    /// thread draws every thread's latest whole batch until a newer one comes
     /// (<see cref="Renderer.Render(DrawQueue, in FrameInfo, TextureRegistry?, uint)"/>); its own drawing shows in the
     /// same frame. Colors are Dear ImGui's (0xAABBGGRR, <see cref="Col32"/>).
     /// </summary>

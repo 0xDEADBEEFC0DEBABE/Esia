@@ -591,8 +591,9 @@ ESIA_C_API void esia_renderer_set_effect_source(esia_renderer* renderer, esia_ef
 /* Drawing published from any thread to the thread that renders (esia/render/draw_queue.hpp): one object for every
  * thread. A thread just draws - its batch begins with its first call and is published when its next burst of drawing
  * begins after a pause; esia_draw_queue_commit publishes it at once (the lowest latency) and from then on that thread's
- * batches end only at its commits. The render thread draws every thread's latest whole batch (never half of one) until
- * a newer one comes; its own drawing shows in the same frame. Text needs the FreeType text system (any thread). */
+ * batches end only at its commits (a thread that draws only now and then commits: its last drawing would wait for its
+ * next). The render thread draws every thread's latest whole batch (never half of one) until a newer one comes; its
+ * own drawing shows in the same frame. Text needs the FreeType text system (any thread). */
 typedef struct esia_draw_queue esia_draw_queue;
 
 typedef struct esia_draw_queue_desc
