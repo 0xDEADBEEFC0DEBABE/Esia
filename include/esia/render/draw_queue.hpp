@@ -43,7 +43,8 @@ namespace esia
         double maxAge = 0.0;                // > 0: a thread's drawing older than this many seconds is not drawn
     };
 
-    // What threads draw for: set from the DrawData Compose composes into, or by SetFrame.
+    // What threads draw for: set from the DrawData Compose composes into, or by SetFrame (before the first Compose: no
+    // bounds, one pixel per unit).
     struct DrawQueueFrame
     {
         Rect clip{0, 0, 0, 0};         // the lists' outermost clip (UI units)

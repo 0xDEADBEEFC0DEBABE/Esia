@@ -1,5 +1,6 @@
 // Esia - the C API (include/esia/c/esia.h): the library, textures, text, draw lists, styles, the Painter, SVG and the
-// renderer. Devices: esia_c_devices.cpp; the Win32 window surface: esia_c_win32.cpp.
+// renderer. Devices: esia_c_devices.cpp; drawing from any thread: esia_c_queue.cpp; the Win32 window surface:
+// esia_c_win32.cpp.
 #include "esia_c_internal.hpp"
 
 #include "esia/text/system_fonts.hpp"
@@ -151,8 +152,8 @@ namespace
     }
 
     // a painter's C++ object, or null (no painter, or one never reset onto a list)
-    Painter* P(esia_painter* p) { return p && p->painter ? &*p->painter : nullptr; }
-    const Painter* P(const esia_painter* p) { return p && p->painter ? &*p->painter : nullptr; }
+    Painter* P(esia_painter* p) { return !p ? nullptr : p->external ? p->external : p->painter ? &*p->painter : nullptr; }
+    const Painter* P(const esia_painter* p) { return !p ? nullptr : p->external ? p->external : p->painter ? &*p->painter : nullptr; }
 
     void Out(esia_vec2* out, Vec2 v)
     {
@@ -160,6 +161,8 @@ namespace
             *out = esia::c::FromVec2(v);
     }
 }
+
+PainterEnv esia::c::ToPainterEnv(const esia_painter_env* env) { return ToEnv(env); }
 
 // ------------------------------------------------------------------------------------------------------- library
 
@@ -1332,8 +1335,34 @@ ESIA_C_API esia_renderer* esia_renderer_create(esia_device* device)
 
 ESIA_C_API void esia_renderer_destroy(esia_renderer* renderer) { delete renderer; }
 
+} // extern "C"
+
+namespace
+{
+    esia_bool RenderFrame(esia_renderer* renderer, const esia_frame* frame, esia_draw_queue* queue, esia_textures* textures, esia_target target,
+                          const esia_render_params* params);
+}
+
+extern "C" {
+
 ESIA_C_API esia_bool esia_renderer_render(esia_renderer* renderer, const esia_frame* frame, esia_textures* textures, esia_target target,
                                           const esia_render_params* params)
+{
+    return RenderFrame(renderer, frame, nullptr, textures, target, params);
+}
+
+ESIA_C_API esia_bool esia_renderer_render_queue(esia_renderer* renderer, const esia_frame* frame, esia_draw_queue* queue, esia_textures* textures,
+                                               esia_target target, const esia_render_params* params)
+{
+    return RenderFrame(renderer, frame, queue, textures, target, params);
+}
+
+} // extern "C"
+
+namespace
+{
+esia_bool RenderFrame(esia_renderer* renderer, const esia_frame* frame, esia_draw_queue* queue, esia_textures* textures, esia_target target,
+                      const esia_render_params* params)
 {
     if (!renderer || !frame || frame->list_count < 0 || (frame->list_count > 0 && !frame->lists))
     {
@@ -1352,6 +1381,8 @@ ESIA_C_API esia_bool esia_renderer_render(esia_renderer* renderer, const esia_fr
                                                                                                      : Vec2(1, 1);
     dd.time = frame->time;
     dd.deltaTime = frame->delta_time;
+    if (queue)
+        queue->queue.Compose(dd);   // every thread's latest drawing, above the frame's lists
 
     esia_render_params scratch;
     const esia_render_params& c = Versioned(params, scratch, &esia_render_params_init);
@@ -1387,6 +1418,9 @@ ESIA_C_API esia_bool esia_renderer_render(esia_renderer* renderer, const esia_fr
     return ESIA_TRUE;
     ESIA_C_GUARD_END(ESIA_FALSE)
 }
+}
+
+extern "C" {
 
 ESIA_C_API void esia_renderer_stats(const esia_renderer* renderer, esia_render_stats* out)
 {

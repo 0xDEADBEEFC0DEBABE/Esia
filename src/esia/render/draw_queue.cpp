@@ -53,7 +53,9 @@ namespace esia
         std::uint64_t serial = gQueueSerial.fetch_add(1, std::memory_order_relaxed);
         mutable std::mutex mutex;   // producers, frame, orders
         std::vector<std::unique_ptr<Producer>> producers;
-        DrawQueueFrame frame;
+        // before the first Compose (and without SetFrame): no bounds, one pixel per unit - what threads draw before the
+        // render thread's first frame shows in it
+        DrawQueueFrame frame{Rect(-1.0e6f, -1.0e6f, 1.0e6f, 1.0e6f), 1.0f, -1.0};
         bool frameSet = false;
         std::uint32_t nextIndex = 0;
         double lastSweep = 0.0;

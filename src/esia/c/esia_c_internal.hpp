@@ -3,6 +3,7 @@
 #include "esia/c/esia.h"
 
 #include "esia/core/draw_list.hpp"
+#include "esia/render/draw_queue.hpp"
 #include "esia/core/texture.hpp"
 #include "esia/render/painter.hpp"
 #include "esia/render/renderer.hpp"
@@ -11,7 +12,9 @@
 #include "esia/text/text.hpp"
 
 #include <memory>
+#include <mutex>
 #include <new>
+#include <unordered_map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,6 +39,15 @@ struct esia_draw_list
 struct esia_painter
 {
     std::optional<esia::Painter> painter;
+    esia::Painter* external = nullptr;   // a painter someone else owns (a DrawQueue thread's)
+};
+
+struct esia_draw_queue
+{
+    explicit esia_draw_queue(const esia::DrawQueueDesc& d) : queue(d) {}
+    esia::DrawQueue queue;
+    std::mutex mutex;   // painters
+    std::unordered_map<std::uint64_t, std::unique_ptr<esia_painter>> painters;   // by thread (CurrentThreadToken)
 };
 
 struct esia_device
@@ -84,6 +96,7 @@ namespace esia::c
     inline text::FontRef ToFont(esia_font f) { return {f.id, f.size}; }
 
     rhi::Format ToFormat(std::int32_t format);   // Unknown for a value the API does not have
+    PainterEnv ToPainterEnv(const esia_painter_env* env);   // (null, or an older caller's shorter struct: the defaults)
 }
 
 // Every entry point catches what C++ may throw (allocation failures): nothing crosses the C boundary.
