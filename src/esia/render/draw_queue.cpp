@@ -43,7 +43,13 @@ namespace esia
         bool open = false;          // a batch is being drawn into lists[write]
         bool ownsBatch = false;     // the queue began the thread's batch, and ends it where it publishes
         bool explicitCommits = false;
-        double lastCall = 0.0, burstStart = 0.0, interval = 1.0 / 60.0;
+        double lastCall = 0.0, burstStart = 0.0;
+        // the automatic mode's idea of the thread's rhythm: its last nine periods from one burst's start to the next's,
+        // and their median (60 Hz until three are known) - a long tick (a hitch, a thread that slept long) or one split
+        // by a stall does not move it
+        double periods[9] = {};
+        unsigned periodCount = 0;
+        double period = 1.0 / 60.0;
         std::optional<Painter> painter;
     };
 
@@ -107,8 +113,25 @@ namespace esia
 
     namespace
     {
-        // the batch a burst starts after a pause: its last one is complete
-        double Pause(const DrawQueue::Producer& p) { return std::max(0.001, 0.25 * p.interval); }
+        // the batch a burst starts after a pause - a quarter of the thread's period, 1 ms at least -: its last one is
+        // complete
+        double Pause(const DrawQueue::Producer& p) { return std::max(0.001, 0.25 * p.period); }
+
+        // a batch open this long without a pause is published at the thread's next call: its rhythm changed (it is learnt
+        // again), or it never pauses (it should commit)
+        constexpr double kMaxBurst = 0.25;
+
+        void Learn(DrawQueue::Producer& p, double period)
+        {
+            p.periods[p.periodCount++ % 9u] = period;
+            const unsigned n = std::min(p.periodCount, 9u);
+            if (n < 3)
+                return;
+            double sorted[9];
+            std::copy(p.periods, p.periods + n, sorted);
+            std::nth_element(sorted, sorted + n / 2, sorted + n);
+            p.period = sorted[n / 2];
+        }
 
         // Publishes the batch being drawn (the thread's mode stays: the automatic mode's hand-overs, the render thread's
         // own batch, Clear).
@@ -155,8 +178,18 @@ namespace esia
         if (!p->explicitCommits)
         {
             now = Now();
-            if (p->open && p->lastCall > 0.0 && now - p->lastCall > Pause(*p))
-                Publish(*p);   // a new burst: the last one is complete
+            if (p->open && p->lastCall > 0.0)
+            {
+                if (now - p->lastCall > Pause(*p))
+                    Publish(*p);   // a new burst: the last one is complete
+                else if (now - p->burstStart > kMaxBurst)
+                {
+                    Publish(*p);
+                    p->periodCount = 0;
+                    p->period = 1.0 / 60.0;
+                    p->burstStart = 0.0;   // (no period from this one)
+                }
+            }
             p->lastCall = now;
         }
         if (!p->open)
@@ -188,7 +221,7 @@ namespace esia
             if (!p->explicitCommits)
             {
                 if (p->burstStart > 0.0)
-                    p->interval = 0.8 * p->interval + 0.2 * std::clamp(now - p->burstStart, 0.001, 1.0);
+                    Learn(*p, std::clamp(now - p->burstStart, 0.001, 1.0));
                 p->burstStart = now;
             }
         }

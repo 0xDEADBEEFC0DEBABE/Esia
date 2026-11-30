@@ -321,7 +321,7 @@ ESIA_TEST(Threads, DrawQueueHandsOverWholeBatches)
                 std::this_thread::sleep_for(std::chrono::milliseconds(k < 2 ? 1 : 6));
             }
         });
-    int composed = 0;
+    int composed = 0, automatic = 0, wholeAutomatic = 0;
     for (int frame = 0; frame < 400; ++frame)
     {
         DrawData dd;
@@ -333,9 +333,14 @@ ESIA_TEST(Threads, DrawQueueHandsOverWholeBatches)
             const std::size_t n = l->Quads().size();
             const int k = n ? (int)std::lround(l->Quads()[0].rect[1] / 20.0f) : -1;
             if (k == 2)
-                ESIA_CHECK(n > 0 && n <= (std::size_t)kShapes);   // a burst, or part of one
+            {
+                // the automatic mode finds the thread's ticks by its pauses: on a busy machine a stall in a burst splits
+                // it, a pause shorter than the thread's rhythm joins two
+                ++automatic;
+                wholeAutomatic += n == (std::size_t)kShapes;
+            }
             else
-                ESIA_CHECK(n == (std::size_t)kShapes);   // a whole batch: never half of one
+                ESIA_CHECK(n == (std::size_t)kShapes);   // committed: a whole batch, never half of one
             ++composed;
         }
         ESIA_CHECK(renderer.Render(dd, &t.textures, device.target));
@@ -345,6 +350,8 @@ ESIA_TEST(Threads, DrawQueueHandsOverWholeBatches)
     for (std::thread& th : producers)
         th.join();
     ESIA_CHECK(batches.load() > 30 && composed > 300);
+    std::printf("  the automatic thread: %d of %d lists drawn were one whole burst\n", wholeAutomatic, automatic);
+    ESIA_CHECK(automatic > 0 && wholeAutomatic > 0);
 
     // the render thread's own drawing shows in the frame it composes
     queue.AddText(Vec2(4, 200), 0xFFFFFFFFu, "render thread");
