@@ -128,10 +128,11 @@ if(TARGET esia_text_ft)
     add_test(NAME esia_bench_smoke_in_flight COMMAND esia_bench --backend null --frames 3 --warmup 1 --size 640x400 --in-flight)
 endif()
 
-# Drawing from any thread (docs/THREADING.md): leases, atlas generations, text from several threads, the DrawQueue
+# Drawing from any thread (docs/THREADING.md): leases, atlas generations, text from several threads, the DrawQueue - step
+# by step (test_threads.cpp) and under randomized stress (test_thread_stress.cpp: ESIA_STRESS_SECONDS, ESIA_STRESS_SEED)
 if(TARGET esia_text_ft)
-    esia_add_test(esia_thread_tests threads/test_threads.cpp)
-    target_link_libraries(esia_thread_tests PRIVATE esia::render esia_text_ft esia::backends)
+    esia_add_test(esia_thread_tests threads/test_threads.cpp threads/test_thread_stress.cpp)
+    target_link_libraries(esia_thread_tests PRIVATE esia::render esia::svg esia_text_ft esia::backends)
     target_compile_definitions(esia_thread_tests PRIVATE ESIA_TEST_FONT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fonts")
 endif()
 

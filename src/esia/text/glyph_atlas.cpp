@@ -54,6 +54,12 @@ namespace esia::text
                    !shared->startOver.load(std::memory_order_relaxed);
         }
 
+        void Repin(void*) override
+        {
+            std::lock_guard<std::mutex> lock(shared->mutex);
+            ++pins;
+        }
+
         void Unpin(void*) override
         {
             std::unique_lock<std::mutex> lock(shared->mutex);
@@ -180,11 +186,7 @@ namespace esia::text
         Switch(desc_.format, desc_.flags);
     }
 
-    void GlyphAtlas::Pin(Generation& g) const
-    {
-        if (PinInThreadBatch(&g, nullptr))
-            ++g.pins;
-    }
+    void GlyphAtlas::Pin(Generation& g) const { g.pins += PinInThreadBatch(&g, nullptr); }
 
     const GlyphSlot* GlyphAtlas::Find(std::uint64_t key) const
     {

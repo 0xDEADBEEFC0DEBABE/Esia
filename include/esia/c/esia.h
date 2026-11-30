@@ -609,7 +609,8 @@ ESIA_C_API void esia_draw_queue_desc_init(esia_draw_queue_desc* desc);
 ESIA_C_API esia_draw_queue* esia_draw_queue_create(const esia_draw_queue_desc* desc);
 /* after every thread stopped drawing through it and the last render using it returned */
 ESIA_C_API void esia_draw_queue_destroy(esia_draw_queue* queue);
-/* the calling thread: its painter (the whole Painter API; valid until this thread's batch is published), publishing */
+/* the queue's painter (the whole Painter API): each call through it draws into the calling thread's batch. One handle for
+ * every thread, good as long as the queue (keep it); the queue's, not the caller's to destroy or reset. Then publishing: */
 ESIA_C_API esia_painter* esia_draw_queue_painter(esia_draw_queue* queue);
 ESIA_C_API void esia_draw_queue_commit(esia_draw_queue* queue);
 ESIA_C_API void esia_draw_queue_discard(esia_draw_queue* queue);         /* drops the batch being drawn */

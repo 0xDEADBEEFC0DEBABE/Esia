@@ -1,8 +1,6 @@
 // Esia - the C API's DrawQueue (include/esia/c/esia.h, "drawing from any thread"): esia::DrawQueue for C.
 #include "esia_c_internal.hpp"
 
-#include "esia/core/lease.hpp"
-
 #include <cstring>
 
 using namespace esia;
@@ -53,16 +51,7 @@ ESIA_C_API esia_painter* esia_draw_queue_painter(esia_draw_queue* queue)
         SetError("esia_draw_queue_painter: no queue");
         return nullptr;
     }
-    ESIA_C_GUARD_BEGIN
-    Painter& painter = queue->queue.Paint();   // (the thread's batch begins here if none is open)
-    const std::uint64_t me = CurrentThreadToken();
-    std::lock_guard<std::mutex> lock(queue->mutex);
-    std::unique_ptr<esia_painter>& handle = queue->painters[me];
-    if (!handle)
-        handle = std::make_unique<esia_painter>();
-    handle->external = &painter;
-    return handle.get();
-    ESIA_C_GUARD_END(nullptr)
+    return &queue->painter;   // (every call through it: the calling thread's batch, begun then if none is open)
 }
 
 ESIA_C_API void esia_draw_queue_commit(esia_draw_queue* queue)
@@ -125,8 +114,6 @@ ESIA_C_API void esia_draw_queue_release_thread(esia_draw_queue* queue)
         return;
     ESIA_C_GUARD_BEGIN
     queue->queue.ReleaseThread();
-    std::lock_guard<std::mutex> lock(queue->mutex);
-    queue->painters.erase(CurrentThreadToken());
     ESIA_C_GUARD_END_VOID
 }
 

@@ -42,7 +42,8 @@ thread's list, valid until its batch is published; `List()` is the list itself.
 ## 2. Rules
 
 * **One `DrawQueue` for every thread**: each thread draws into lists of its own, never another's, so threads never wait
-  on each other while they draw.
+  on each other while they draw. A thread may draw into several queues too (overlays of their own): each list keeps
+  what it draws from, and the thread gets one batch a burst, not one per queue.
 * **The render thread** calls `Compose` before every `Render` that should show the threads' drawing, in the order
   Compose, Render, Compose ... The lists `Compose` adds stay valid until the next `Compose`.
 * **Lifetime**: destroy the queue after every thread stopped drawing through it and the last `Render` using its lists
@@ -76,6 +77,12 @@ around a thread's drawing: `EndThreadBatch` returns a `Lease`, released by whoev
 Each thread sees exactly the calls a single thread would have made, in the same order, so it lays out and draws
 exactly what one thread draws (`Threads.TextFromManyThreadsDrawsAsOneThread`: four threads, the pixels of one).
 
+A rendering change (`SetRendering`) is taken by each thread at its next batch start, the first one applying it to the
+library and the atlases. A thread behind it until then rasterizes what it adds to the shared atlases with the rendering
+they hold, not its own - a key never keeps an old rendering's glyph for everyone
+(`Threads.AThreadBehindTheRenderingRasterizesTheNewOne`) - and a change taken after a newer one was applied never
+replaces it (each carries its serial).
+
 ### 3.2 Glyph pages: generations and pins
 
 A glyph atlas's pages filled from empty are a *generation*. With one thread an atlas starts over in place when it is
@@ -88,8 +95,13 @@ With threads a list drawn on one thread may be rendered on another later, so:
   place exactly as before. Pinned, it is **frozen** (nothing goes in any more) and a new generation starts on new pages;
   the frozen one goes with its last pin.
 * A batch ends at its thread's next batch start (`NewFrame`: the frame contract, the lists it drew were rendered) and
-  its pins are released - or it is handed over (`EndThreadBatch`, a queue's publish) and its pins go with the lists as a
-  `Lease`, released after the `Render` that drew them last.
+  its pins are released - or it is handed over (`EndThreadBatch`) and its pins go with the lists as a `Lease`, released
+  after the `Render` that drew them last.
+* A list drawn beside others on its thread - a queue's list, next to the render thread's own frame or another queue's
+  list - has pins of its own, a `PinCollector`: opened with the list, it takes a pin of everything the thread's batch
+  holds and of everything the thread pins until the list is published, and goes with the list as its `Lease`. A list
+  that stays up keeps its pages whatever begins or ends its thread's batch meanwhile (the render thread's next frames,
+  another queue's bursts).
 * **No lock in a steady frame**: a thread's pins of current generations stay from one of its batches to the next while
   nothing starts the atlas over (`PinOwner::KeepPin`); a start-over pending at a batch start releases them first, so
   with one thread it still happens in place.
@@ -100,8 +112,13 @@ With threads a list drawn on one thread may be rendered on another later, so:
 
 Each drawing thread has three lists: being drawn, published (not taken yet), and taken by the render thread (drawn every
 frame until a newer one is taken). Publishing swaps the first two, `Compose` the last two, each under the thread's own
-small lock - twice a frame at most, uncontended. A list's lease goes with it and is released by the `Compose` after the
-last `Render` that drew it.
+small lock - twice a frame at most, uncontended. A list's lease (its `PinCollector`'s pins) goes with it and is
+released by the `Compose` after the last `Render` that drew it.
+
+A thread that draws through queues only gets its batches - its text system's `NewFrame`, with the queue's density and
+clock - from them: one a burst, begun where the first of its lists opens since the last (several queues: still one). A
+thread with frames of its own (the render thread) draws in those. Each thread finds its producer in a queue through a
+few thread-local entries, and by its thread token beyond them (a thread drawing into more than four queues).
 
 ## 4. Cost and verification
 
@@ -110,13 +127,27 @@ last `Render` that drew it.
 * **The same pixels**: the 45 conformance scenes, 3 frames each, byte for byte the same as before on Direct3D 9, 10, 11,
   12, OpenGL, OpenGL ES and Vulkan.
 * `esia_thread_tests` (`tests/threads`): atlas start-overs with and without pins, kept pins, pins of threads that ended,
-  generations that outlive their atlas, four threads drawing text (the pixels of one), the queue handing over whole
-  batches only while three threads draw (two committing, one by its pauses), text stress while the atlas starts over
-  every few frames.
+  generations that outlive their atlas, pin collectors (and one closed from another thread), four threads drawing text
+  (the pixels of one), the queue handing over whole batches only while three threads draw (two committing, one by its
+  pauses), text stress while the atlas starts over every few frames, one thread drawing into six queues, lists that
+  stay up while the atlas starts over again and again (the render thread's own drawing; a label in a second queue on
+  one thread): the same pixels.
+* Randomized stress (`tests/threads/test_thread_stress.cpp`; `ESIA_STRESS_SECONDS` each, 1 by default, and
+  `ESIA_STRESS_SEED`): a small atlas hammered by threads that keep, end and hand over batches and open pin collectors
+  while it starts over and changes kind - every glyph a lease or a collector holds checked, texel by texel, against a
+  copy of every upload; threads that come and go by the ten thousand; the text system's every call from many threads
+  while the rendering, the fonts and the fallbacks change; the queue under producers of every kind (committing,
+  automatic, discarding, clearing, releasing themselves, reordering, drawing into eight queues, ending mid-batch); SVG
+  from every thread; a queue destroyed while its threads run on; five lists that stay up, rendered alone again and
+  again while all of that goes on - their pixels never change.
 * `esia_c_api_render_<backend>`: two threads through the C API's queue and two through `esia::DrawQueue`, the same
-  pixels on every backend; `esia_csharp_check`: the C# bindings' queue against C.
-* The Threads workflow (`.github/workflows/threads.yml`): these tests under ThreadSanitizer on Linux, for pull requests
-  that touch the engine and by hand.
+  pixels on every backend; `CApi.QueuePainterServesEveryThread`: one queue painter handle for every thread and batch;
+  `esia_csharp_check`: the C# bindings' queue against C.
+* The Threads workflow (`.github/workflows/threads.yml`): these tests under ThreadSanitizer, and under AddressSanitizer
+  + UBSan, on Linux, for pull requests that touch the engine and by hand. Mesa's software drivers (lavapipe, llvmpipe)
+  are not built with them and their worker threads hand work over through futexes ThreadSanitizer does not see: reports
+  with a frame in them are suppressed (`tests/esia_test.cpp`). Locally also pinned to one CPU (`taskset -c 0`:
+  preemption anywhere) and three instances at once - the two ways that found a race the plain runs did not.
 
 ## 5. Not done
 

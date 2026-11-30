@@ -7,11 +7,16 @@
 // frame contract every single-thread program keeps (NewFrame, draw, Render, NewFrame) - or handed over as a *Lease*,
 // which the thread that renders those lists releases afterwards.
 //
+// A list drawn on a thread beside others - a DrawQueue's, next to the thread's own frame or other queues' lists - has
+// pins of its own: a *PinCollector*, open while it is drawn, takes a pin of everything the thread's batch holds and of
+// everything the thread pins, whatever begins or ends that batch meanwhile.
+//
 // Nothing here has to be called by hand in the usual cases:
 //   * a TextSystem's NewFrame on a thread is that thread's batch start (it ends the thread's previous batch, releasing
 //     its pins: the previous frame was rendered - but for the pins of what is still current, an atlas generation
 //     nothing starts over, which stay rather than go and come back every frame);
-//   * a DrawQueue begins, ends and hands over the batches of the threads drawing through it.
+//   * a DrawQueue begins the batches of threads that draw through queues only, and hands each list over with its own
+//     pins (a PinCollector's).
 // BeginThreadBatch / EndThreadBatch are for programs that hand lists between threads themselves.
 //
 // A thread that ends with its batch open (a pool thread that drew and went away) loses nothing and leaks nothing: its
@@ -28,6 +33,9 @@ namespace esia
     {
     public:
         virtual void Unpin(void* item) = 0;
+        // One more pin of `item`, which the caller holds a pin of (a PinCollector's of what a batch holds): Unpin is
+        // called once more.
+        virtual void Repin(void* item) = 0;
         // Whether the calling thread's pin of `item` may stay into its next batch (BeginThreadBatch): true for what that
         // thread will most likely pin again at once - an atlas's current generation while nothing starts it over.
         virtual bool KeepPin(void* item)
@@ -83,11 +91,37 @@ namespace esia
     // Names the calling thread's current batch: what was pinned in a batch with another epoch is not pinned now.
     inline std::uint64_t ThreadBatchEpoch() { return batch_state::epoch; }
 
-    // For pinnable objects (text::GlyphAtlas): pins `item` of `owner` in the calling thread's batch, once per batch -
-    // true when it was pinned now (the owner counts it), false when the batch holds it already or no batch is open.
-    ESIA_API bool PinInThreadBatch(PinOwner* owner, void* item);
+    // For pinnable objects (text::GlyphAtlas): pins `item` of `owner` in the calling thread's batch, once per batch, and
+    // in each PinCollector open on the thread that does not hold it yet - how many pins that took (the owner counts
+    // them: 0 when all of them hold it already, or nothing is open).
+    ESIA_API int PinInThreadBatch(PinOwner* owner, void* item);
     // Whether the calling thread's open batch holds a pin of `item` of `owner` (pinned in it, or kept from the last).
     ESIA_API bool ThreadBatchHolds(const PinOwner* owner, const void* item);
+
+    // The pins of one list drawn on a thread beside others (a DrawQueue's: next to the thread's own frame, other queues'
+    // lists). Opened on a thread with its batch open, it takes a pin of everything that batch holds - what the list may
+    // draw again without a lookup - and of everything the thread pins until it is closed: so the list keeps what it drew
+    // from, whatever begins or ends the thread's batch meanwhile.
+    class ESIA_API PinCollector
+    {
+    public:
+        PinCollector() = default;
+        ~PinCollector() { Close().Release(); }
+        PinCollector(const PinCollector&) = delete;
+        PinCollector& operator=(const PinCollector&) = delete;
+
+        // On the calling thread (closed first if it was open).
+        void Open();
+        // Its pins, and it collects no more. On the thread it is open on, or on any thread once that one draws no more
+        // with it (it ended, or the queue it draws for is being destroyed).
+        Lease Close();
+        bool IsOpen() const { return thread_ != 0; }
+
+    private:
+        friend struct ThreadBatchAccess;
+        std::vector<Lease::Pin> pins_;
+        std::uint64_t thread_ = 0;   // CurrentThreadToken of the thread it is open on; 0: closed
+    };
 
     // A token naming the calling thread, never reused; and whether the thread a token names still runs (per-thread state
     // of a thread that ended can be reused: the text system's).

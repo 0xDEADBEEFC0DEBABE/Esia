@@ -7,6 +7,7 @@
 #include "esia/render/draw_queue.hpp"
 #include "esia/render/renderer.hpp"
 #include "esia/rhi/backend_registry.hpp"
+#include "esia/svg/svg.hpp"
 #include "esia/text/freetype.hpp"
 #include "esia/text/glyph_atlas.hpp"
 
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -220,6 +222,65 @@ ESIA_TEST(Threads, AtlasOutlivedByAPin)
     lease.Release();   // (ASan / page heap: no use after free)
 }
 
+ESIA_TEST(Threads, PinCollectorKeepsWhatItsThreadPinned)
+{
+    // A list drawn beside others on a thread (a queue's) keeps the generations it draws from, whatever the thread's batch
+    // does meanwhile.
+    TextureRegistry textures;
+    text::GlyphAtlasDesc d;
+    d.pageSize = 64;
+    d.maxPages = 1;
+    text::GlyphAtlas atlas(textures, d);
+    BeginThreadBatch();
+    const text::GlyphSlot* a = atlas.Add(1, Square(30, 200), Rect());   // pinned in the batch before the list opens
+    ESIA_CHECK(a && a->page);
+    const TextureId page = a->page;
+    PinCollector list;
+    list.Open();   // a pin of what the batch holds
+    ESIA_CHECK(list.IsOpen());
+    BeginThreadBatch(false);   // the thread's own frame begins again: the batch lets its pins go
+    for (int i = 2; i < 10; ++i)
+        atlas.Add((std::uint64_t)i, Square(30, 100), Rect());   // overflow
+    atlas.BeginFrame();
+    ESIA_CHECK(atlas.Resets() == 1 && atlas.LiveGenerations() == 2);   // the list's pin froze it
+    const text::GlyphSlot* b = atlas.Add(1, Square(30, 200), Rect());   // the new generation: pinned in both
+    ESIA_CHECK(b && b->page != page);
+    EndThreadBatch().Release();
+    Lease lease = list.Close();
+    ESIA_CHECK(lease.Count() == 2 && !list.IsOpen());
+    TextureInfo info;
+    ESIA_CHECK(textures.Info(page, info));
+    lease.Release();   // the list was rendered
+    ESIA_CHECK(atlas.LiveGenerations() == 1 && !textures.Info(page, info));
+}
+
+ESIA_TEST(Threads, PinCollectorClosedFromAnotherThread)
+{
+    // a queue destroyed while a thread that drew into it runs on: its list's pins are taken from another thread, and the
+    // thread pins nothing into it afterwards
+    TextureRegistry textures;
+    text::GlyphAtlas atlas(textures, text::GlyphAtlasDesc{});
+    PinCollector list;
+    std::atomic<int> step{0};
+    std::thread drawer([&] {
+        BeginThreadBatch();
+        atlas.Add(1, Square(8, 255), Rect());
+        list.Open();
+        step = 1;
+        while (step.load() != 2)
+            std::this_thread::yield();
+        atlas.Add(2, Square(8, 255), Rect());
+        EndThreadBatch().Release();
+    });
+    while (step.load() != 1)
+        std::this_thread::yield();
+    Lease lease = list.Close();
+    step = 2;
+    drawer.join();
+    ESIA_CHECK(lease.Count() == 1 && !list.IsOpen());
+    lease.Release();
+}
+
 ESIA_TEST(Threads, TextFromManyThreadsDrawsAsOneThread)
 {
     constexpr int kThreads = 4, kW = 320, kH = 240;
@@ -289,6 +350,199 @@ ESIA_TEST(Threads, TextFromManyThreadsDrawsAsOneThread)
             leases[k].Release();
         }
     }
+}
+
+ESIA_TEST(Threads, AThreadBehindTheRenderingRasterizesTheNewOne)
+{
+    // Another thread changed the rendering and took it first (the atlas started over in the new kind); this one has not
+    // started a batch since. The glyphs it misses now go into the atlas every thread draws from: they must be the new
+    // rendering's, the pixels one thread with the new rendering draws - not this thread's old one, kept for everyone.
+    constexpr int kW = 240, kH = 40;
+    rhi::HeadlessDevice device;
+    if (!GpuDevice(device, kW, kH))
+    {
+        std::printf("  skipped: no GPU device here\n");
+        return;
+    }
+    const char* const kText = "Hamburgefonstiv 0123";
+    struct Case
+    {
+        const char* name;
+        text::TextRendering before, after;
+    };
+    const Case cases[] = {{"design -> cleartype", text::TextRendering::Design(), text::TextRendering::ClearType()},
+                          {"cleartype -> crisp", text::TextRendering::ClearType(), text::TextRendering::Crisp()},
+                          {"design -> crisp", text::TextRendering::Design(), text::TextRendering::Crisp()}};
+    for (const Case& c : cases)
+    {
+        // one thread with the new rendering from the start
+        std::vector<std::uint8_t> reference;
+        {
+            text::FreeTypeDesc desc;
+            desc.rendering = c.after;
+            Text t(desc);
+            render::Renderer renderer(*device.device);
+            t.system->NewFrame({1.0f, 0.0});
+            DrawList list;
+            list.Reset(Rect(0, 0, kW, kH));
+            PainterEnv env;
+            env.text = t.system.get();
+            Painter(list, env).Text(Vec2(4, 8), text::FontRef{t.font.id, 13.0f}, Color(1, 1, 1, 1), kText);
+            reference = RenderAlone(renderer, device, t.textures, list, kW, kH);
+        }
+        // two threads: this one changes the rendering and takes it; the other draws before its next batch start, then
+        // after it (from the atlas: what it rasterized before)
+        text::FreeTypeDesc desc;
+        desc.rendering = c.before;
+        Text t(desc);
+        render::Renderer renderer(*device.device);
+        std::atomic<int> step{0};
+        DrawList late;
+        Lease lateLease;
+        std::thread behind([&] {
+            t.system->NewFrame({1.0f, 0.0});   // its batch, with the old rendering
+            step = 1;
+            while (step.load() != 2)
+                std::this_thread::yield();
+            PainterEnv env;
+            env.text = t.system.get();
+            {
+                DrawList scratch;
+                scratch.Reset(Rect(0, 0, kW, kH));
+                Painter(scratch, env).Text(Vec2(4, 8), text::FontRef{t.font.id, 13.0f}, Color(1, 1, 1, 1), kText);   // missed: rasterized now
+            }
+            t.system->NewFrame({1.0f, 0.0});   // it takes the new rendering
+            late.Reset(Rect(0, 0, kW, kH));
+            Painter(late, env).Text(Vec2(4, 8), text::FontRef{t.font.id, 13.0f}, Color(1, 1, 1, 1), kText);
+            lateLease = EndThreadBatch();
+        });
+        while (step.load() != 1)
+            std::this_thread::yield();
+        t.system->SetRendering(c.after);
+        t.system->NewFrame({1.0f, 0.0});   // this thread takes it first
+        step = 2;
+        behind.join();
+        const std::vector<std::uint8_t> px = RenderAlone(renderer, device, t.textures, late, kW, kH);
+        int differ = 0;
+        for (std::size_t i = 0; i < px.size() && i < reference.size(); ++i)
+            differ += px[i] != reference[i];
+        std::printf("  %s: %d bytes differ\n", c.name, differ);
+        ESIA_CHECK(!reference.empty() && px == reference);
+        lateLease.Release();
+    }
+}
+
+ESIA_TEST(Threads, LargeSvgOfAQueueStaysWhileItsListIsUp)
+{
+    // A drawing larger than an SVG atlas's page gets a texture of its own, let go when the frame before did not draw it.
+    // A thread drew one through a queue; frames later it draws something else, not published yet - its list with the
+    // drawing is still the one up, and its texture must stay until that list is replaced.
+    constexpr int kW = 120, kH = 120;
+    rhi::HeadlessDevice device;
+    if (!GpuDevice(device, kW, kH))
+    {
+        std::printf("  skipped: no GPU device here\n");
+        return;
+    }
+    const svg::Document doc = svg::Document::Parse("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+                                                   "<rect width='100' height='100' fill='#204080'/><circle cx='50' cy='50' r='30' fill='#ff8000'/></svg>");
+    ESIA_CHECK(!doc.Empty());
+    TextureRegistry textures;
+    render::Renderer renderer(*device.device);
+    svg::Atlas atlas(textures, 64, 2);   // pages of 64 pixels: the 100 x 100 drawing gets a texture of its own
+    DrawQueue queue(DrawQueueDesc{});
+    std::atomic<int> step{0};
+    std::thread drawer([&] {
+        queue.Commit();
+        atlas.BeginFrame();   // its frame 1: the drawing
+        svg::Draw(queue.Paint(), atlas, doc, Rect(10, 10, 110, 110), Color::White());
+        queue.Commit();
+        step = 1;
+        while (step.load() != 2)
+            std::this_thread::yield();
+        atlas.BeginFrame();   // frame 2: something else, not published yet
+        queue.AddRectFilled(Vec2(0, 0), Vec2(4, 4), Col32(255, 0, 0));
+        atlas.BeginFrame();   // frame 3: the drawing was not drawn in frame 2 - the atlas lets it go
+        step = 3;
+        while (step.load() != 4)
+            std::this_thread::yield();
+        queue.Commit();
+        step = 5;
+        while (step.load() != 6)
+            std::this_thread::yield();
+    });
+    auto composed = [&]() -> const DrawList* {
+        DrawData dd;
+        dd.displaySize = Vec2(kW, kH);
+        queue.Compose(dd);
+        return dd.lists.size() == 1 ? dd.lists[0] : nullptr;
+    };
+    while (step.load() != 1)
+        std::this_thread::yield();
+    const DrawList* first = composed();
+    ESIA_CHECK(first != nullptr);
+    const std::vector<std::uint8_t> before = first ? RenderAlone(renderer, device, textures, *first, kW, kH) : std::vector<std::uint8_t>{};
+    step = 2;
+    while (step.load() != 3)
+        std::this_thread::yield();
+    const DrawList* still = composed();   // nothing newer published: the same list
+    ESIA_CHECK(still == first);
+    if (still)
+    {
+        const std::vector<std::uint8_t> after = RenderAlone(renderer, device, textures, *still, kW, kH);
+        int differ = 0;
+        for (std::size_t i = 0; i < after.size() && i < before.size(); ++i)
+            differ += after[i] != before[i];
+        std::printf("  %d bytes differ\n", differ);
+        ESIA_CHECK(!before.empty() && after == before);
+    }
+    step = 4;
+    while (step.load() != 5)
+        std::this_thread::yield();
+    (void)composed();   // the next list: the first one's texture goes with it
+    step = 6;
+    drawer.join();
+}
+
+ESIA_TEST(Threads, QueueDrawsOnAfterTheThreadReleasedItsText)
+{
+    // A pool's thread lets its text state go (TextSystem::ReleaseThread) between two tasks that draw through a queue in
+    // one batch: the second draws with the thread's new text state, never through the Painter of the one released.
+    Text t;
+    rhi::RegisterBuiltinBackends();
+    std::string error;
+    rhi::HeadlessDevice device = rhi::FindBackend("null")->createHeadless(rhi::HeadlessDesc{}, error);
+    render::Renderer renderer(*device.device);
+    DrawQueue queue({t.system.get(), t.font});
+    std::atomic<bool> drawn{false}, looked{false};
+    std::thread pool([&] {
+        queue.Commit();
+        queue.AddText(Vec2(4, 4), Col32(255, 255, 255), "first task");
+        queue.Paint().Text(Vec2(4, 24), t.font, Color(1, 1, 1, 1), "first task, painter");
+        t.system->ReleaseThread();   // the task is done: its text state goes
+        queue.AddText(Vec2(4, 44), Col32(255, 255, 255), "second task \xE6\xB6\xB2");
+        queue.Paint().Text(Vec2(4, 64), t.font, Color(1, 1, 1, 1), "second task, painter");
+        queue.Commit();
+        drawn = true;
+        while (!looked.load())
+            std::this_thread::yield();
+    });
+    while (!drawn.load())
+        std::this_thread::yield();
+    DrawData dd;
+    dd.displaySize = Vec2(320, 240);
+    queue.Compose(dd);
+    ESIA_CHECK(dd.lists.size() == 1);
+    if (dd.lists.size() == 1)
+    {
+        float lowest = 0.0f;
+        for (const QuadInstance& q : dd.lists[0]->Quads())
+            lowest = std::max(lowest, q.rect[1]);
+        ESIA_CHECK(lowest > 60.0f);   // the second task's text is in the batch
+    }
+    ESIA_CHECK(renderer.Render(dd, &t.textures, device.target));
+    looked = true;
+    pool.join();
 }
 
 ESIA_TEST(Threads, DrawQueueHandsOverWholeBatches)
@@ -413,4 +667,193 @@ ESIA_TEST(Threads, TextStressWhileTheAtlasStartsOver)
         th.join();
     std::printf("  %d frames composed while 4 threads drew\n", frames);
     ESIA_CHECK(frames > 10);
+}
+
+ESIA_TEST(Threads, OneThreadDrawsIntoManyQueues)
+{
+    // more queues than a thread keeps at hand (four): each finds the thread's producer again, never makes another
+    constexpr int kQueues = 6, kTicks = 10;
+    Text t;
+    rhi::RegisterBuiltinBackends();
+    std::string error;
+    rhi::HeadlessDevice device = rhi::FindBackend("null")->createHeadless(rhi::HeadlessDesc{}, error);
+    render::Renderer renderer(*device.device);
+    std::vector<std::unique_ptr<DrawQueue>> queues;
+    for (int q = 0; q < kQueues; ++q)
+        queues.push_back(std::make_unique<DrawQueue>(DrawQueueDesc{t.system.get(), t.font}));
+    std::atomic<bool> drawn{false}, done{false};
+    std::thread drawer([&] {
+        for (int tick = 0; tick < kTicks; ++tick)
+            for (int q = 0; q < kQueues; ++q)
+            {
+                const Vec2 at((float)tick * 10.0f, (float)q * 10.0f);
+                queues[q]->AddRectFilled(at, at + Vec2(8, 8), Col32(255, 255, 255));
+                queues[q]->AddText(Vec2(200.0f, (float)q * 10.0f), Col32(255, 255, 255), "tick");
+                queues[q]->Commit();
+            }
+        drawn = true;
+        while (!done.load())
+            std::this_thread::yield();   // (running while the render thread looks: an ended thread's drawing goes)
+    });
+    while (!drawn.load())
+        std::this_thread::yield();
+    for (int q = 0; q < kQueues; ++q)
+    {
+        DrawData dd;
+        dd.displaySize = Vec2(320, 240);
+        queues[q]->Compose(dd);
+        std::printf("  queue %d: %d list(s), %d thread(s)\n", q, (int)dd.lists.size(), queues[q]->Threads());
+        ESIA_CHECK(dd.lists.size() == 1 && queues[q]->Threads() == 1);   // the one thread's latest
+        if (!dd.lists.empty() && !dd.lists[0]->Quads().empty())
+            ESIA_CHECK(std::fabs(dd.lists[0]->Quads()[0].rect[0] - (float)(kTicks - 1) * 10.0f) < 1.0f);
+        ESIA_CHECK(renderer.Render(dd, &t.textures, device.target));
+    }
+    done = true;
+    drawer.join();
+}
+
+namespace
+{
+    // ever new glyphs in many sizes from the calling thread's own frame: a small atlas fills up and starts over
+    void FillAtlas(text::TextSystem& text, text::FontRef font, int frame)
+    {
+        text.NewFrame({1.0f, 0.0});
+        DrawList scratch;
+        scratch.Reset(Rect(0, 0, 320, 240));
+        PainterEnv env;
+        env.text = &text;
+        Painter p(scratch, env);
+        for (int i = 0; i < 40; ++i)
+        {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%d", frame * 1000 + i * 37);
+            p.Text(Vec2(0.0f, (float)i), text::FontRef{font.id, 10.0f + (float)((frame * 7 + i) % 30)}, Color(1, 1, 1, 1), buf);
+        }
+    }
+
+    const char* const kLabel = "Esia \xE6\xB6\xB2\xE6\x80\x81 label";
+}
+
+ESIA_TEST(Threads, QueueDrawingOfTheRenderThreadKeepsItsGlyphs)
+{
+    // The render thread draws a label through the queue once. It stays up while the render thread's own frames fill the
+    // atlas (small pages) and start it over again and again: its glyphs stay where its list draws them from.
+    constexpr int kW = 240, kH = 48;
+    rhi::HeadlessDevice device;
+    if (!GpuDevice(device, kW, kH))
+    {
+        std::printf("  skipped: no GPU device here\n");
+        return;
+    }
+    text::FreeTypeDesc desc;
+    desc.atlasPageSize = 256;
+    desc.atlasMaxPages = 1;
+    Text t(desc);
+    render::Renderer renderer(*device.device);
+    DrawQueue queue({t.system.get(), t.font});
+    t.system->NewFrame({1.0f, 0.0});
+    queue.AddText(Vec2(4, 8), Col32(255, 255, 255), kLabel);
+    DrawData first;
+    first.displaySize = Vec2(kW, kH);
+    queue.Compose(first);
+    ESIA_CHECK(first.lists.size() == 1);
+    if (first.lists.size() != 1)
+        return;
+    const std::vector<std::uint8_t> before = RenderAlone(renderer, device, t.textures, *first.lists[0], kW, kH);
+    for (int frame = 1; frame <= 30; ++frame)
+    {
+        FillAtlas(*t.system, t.font, frame);
+        DrawData dd;
+        dd.displaySize = Vec2(kW, kH);
+        queue.Compose(dd);   // the label: still the queue's latest
+        ESIA_CHECK(dd.lists.size() == 1);
+    }
+    DrawData last;
+    last.displaySize = Vec2(kW, kH);
+    queue.Compose(last);
+    ESIA_CHECK(last.lists.size() == 1);
+    if (last.lists.size() != 1)
+        return;
+    const std::vector<std::uint8_t> after = RenderAlone(renderer, device, t.textures, *last.lists[0], kW, kH);
+    int differ = 0;
+    for (std::size_t i = 0; i < after.size() && i < before.size(); ++i)
+        differ += after[i] != before[i];
+    std::printf("  %d bytes differ\n", differ);
+    ESIA_CHECK(!before.empty() && after == before);
+}
+
+ESIA_TEST(Threads, ListsOfTwoQueuesOnOneThreadKeepTheirGlyphs)
+{
+    // A thread draws a label into one queue once, and ever new glyphs into another every tick (small pages: the atlas
+    // starts over again and again). The label's list, drawn in the same batches as the other queue's, keeps its glyphs.
+    constexpr int kW = 240, kH = 48, kTicks = 30;
+    rhi::HeadlessDevice device;
+    if (!GpuDevice(device, kW, kH))
+    {
+        std::printf("  skipped: no GPU device here\n");
+        return;
+    }
+    text::FreeTypeDesc desc;
+    desc.atlasPageSize = 256;
+    desc.atlasMaxPages = 1;
+    Text t(desc);
+    render::Renderer renderer(*device.device);
+    DrawQueue ticks({t.system.get(), t.font}), labels({t.system.get(), t.font});
+    std::atomic<int> drawn{0}, composed{0};
+    std::atomic<bool> done{false};
+    std::thread drawer([&] {
+        ticks.Commit();
+        labels.Commit();
+        for (int tick = 0; tick < kTicks; ++tick)
+        {
+            for (int i = 0; i < 40; ++i)
+            {
+                char buf[32];
+                std::snprintf(buf, sizeof buf, "%d", tick * 1000 + i * 37);
+                ticks.AddText(text::FontRef{t.font.id, 10.0f + (float)((tick * 7 + i) % 30)}, Vec2(0.0f, (float)i), Col32(255, 255, 255), buf);
+                if (tick == 0 && i == 20)
+                    labels.AddText(Vec2(4, 8), Col32(255, 255, 255), kLabel);   // in the middle of the other's batch
+            }
+            if (tick == 0)
+                labels.Commit();
+            ticks.Commit();
+            drawn = tick + 1;
+            while (composed.load() < tick + 1)
+                std::this_thread::yield();   // the render thread took it, and let the tick before go
+        }
+        while (!done.load())
+            std::this_thread::yield();   // (running while the render thread looks: an ended thread's drawing goes)
+    });
+    std::vector<std::uint8_t> before;
+    for (int tick = 0; tick < kTicks; ++tick)
+    {
+        while (drawn.load() < tick + 1)
+            std::this_thread::yield();
+        DrawData frame;
+        frame.displaySize = Vec2(kW, kH);
+        ticks.Compose(frame);
+        ESIA_CHECK(renderer.Render(frame, &t.textures, device.target));
+        DrawData label;
+        label.displaySize = Vec2(kW, kH);
+        labels.Compose(label);
+        ESIA_CHECK(label.lists.size() == 1);
+        if (tick == 0 && label.lists.size() == 1)
+            before = RenderAlone(renderer, device, t.textures, *label.lists[0], kW, kH);
+        composed = tick + 1;
+    }
+    DrawData label;
+    label.displaySize = Vec2(kW, kH);
+    labels.Compose(label);
+    ESIA_CHECK(label.lists.size() == 1);
+    if (label.lists.size() == 1)
+    {
+        const std::vector<std::uint8_t> after = RenderAlone(renderer, device, t.textures, *label.lists[0], kW, kH);
+        int differ = 0;
+        for (std::size_t i = 0; i < after.size() && i < before.size(); ++i)
+            differ += after[i] != before[i];
+        std::printf("  %d bytes differ\n", differ);
+        ESIA_CHECK(!before.empty() && after == before);
+    }
+    done = true;
+    drawer.join();
 }

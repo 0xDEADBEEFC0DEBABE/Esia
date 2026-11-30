@@ -2,9 +2,10 @@
 //
 // Each drawing thread has three lists: `write` (being drawn), `ready` (published, not taken yet) and `read` (taken by
 // the render thread, drawn every frame until a newer one is taken). Commit swaps write and ready; Compose swaps ready
-// and read. A list's lease (the glyph pages its batch pinned) goes with it, and is let go by the Compose after the
-// Render that drew it last - the render thread does Compose, Render, Compose ... in that order, so by then that Render
-// has returned. A producer's small lock is taken twice a frame at most (its Commit, the render thread's Compose).
+// and read. A list's lease (the glyph pages it draws from: its PinCollector's pins) goes with it, and is let go by the
+// Compose after the Render that drew it last - the render thread does Compose, Render, Compose ... in that order, so by
+// then that Render has returned. A producer's small lock is taken twice a frame at most (its Commit, the render thread's
+// Compose).
 #include "esia/render/draw_queue.hpp"
 #include "esia/core/lease.hpp"
 #include <algorithm>
@@ -37,11 +38,12 @@ namespace esia
         bool fresh = false;         // `ready` holds a batch the render thread has not taken
 
         // the render thread's
-        bool shown = false;         // `read` holds a published batch
+        std::atomic<bool> shown{false};   // `read` holds a published batch (Threads reads it from any thread)
 
         // the drawing thread's
         bool open = false;          // a batch is being drawn into lists[write]
-        bool ownsBatch = false;     // the queue began the thread's batch, and ends it where it publishes
+        PinCollector pins;          // its pins while it is drawn (esia/core/lease.hpp): the lease it is published with
+        std::uint64_t frames = 0;   // tQueueFrames when it was opened
         bool explicitCommits = false;
         double lastCall = 0.0, burstStart = 0.0;
         // the automatic mode's idea of the thread's rhythm: its last nine periods from one burst's start to the next's,
@@ -81,6 +83,13 @@ namespace esia
         thread_local CacheEntry tProducers[4] = {};   // trivially destructible: nothing runs at thread exit
         thread_local unsigned tNext = 0;
 
+        // A thread that draws through queues only gets its batches - its text system's NewFrame - from them: one a burst,
+        // begun where the first of its lists to open since the thread's last one opens (a thread drawing into several
+        // queues gets one, not one per queue). A thread with batches of its own (the render thread's frames) draws in
+        // those.
+        thread_local std::uint64_t tQueueBatch = 0;    // ThreadBatchEpoch of the batch queues began last (0: none)
+        thread_local std::uint64_t tQueueFrames = 0;   // how many they began
+
         DrawQueue::Producer* Cached(std::uint64_t serial)
         {
             for (CacheEntry& e : tProducers)
@@ -101,6 +110,7 @@ namespace esia
     {
         impl_->desc = desc;
         impl_->desc.env.text = desc.text;
+        impl_->desc.env.glow = nullptr;   // a GlowContainment is one thread's (a Context's), and knows none of these lists
     }
 
     DrawQueue::~DrawQueue()
@@ -138,8 +148,7 @@ namespace esia
         void Publish(DrawQueue::Producer& p)
         {
             p.painter.reset();
-            Lease lease = p.ownsBatch ? EndThreadBatch() : Lease{};
-            p.ownsBatch = false;
+            Lease lease = p.pins.Close();   // what the list draws from (the thread's batch goes on)
             {
                 std::lock_guard<std::mutex> lock(p.mutex);
                 std::swap(p.write, p.ready);
@@ -156,13 +165,25 @@ namespace esia
         Impl& m = *impl_;
         if (Producer* p = Cached(m.serial))
             return *p;
-        auto made = std::make_unique<Producer>();
-        Producer* p = made.get();
-        p->thread = CurrentThreadToken();
+        // not among the queues the thread used last (one drawing into more than four): its producer is found again -
+        // or made, at its first call
+        const std::uint64_t thread = CurrentThreadToken();
+        Producer* p = nullptr;
         {
             std::lock_guard<std::mutex> lock(m.mutex);
-            p->index = m.nextIndex++;
-            m.producers.push_back(std::move(made));
+            for (const std::unique_ptr<Producer>& q : m.producers)
+                if (q->thread == thread && !q->released)
+                {
+                    p = q.get();
+                    break;
+                }
+            if (!p)
+            {
+                m.producers.push_back(std::make_unique<Producer>());
+                p = m.producers.back().get();
+                p->thread = thread;
+                p->index = m.nextIndex++;
+            }
         }
         tProducers[tNext++ & 3u] = CacheEntry{m.serial, p};
         return *p;
@@ -203,17 +224,21 @@ namespace esia
             p->leases[p->write].Release();
             DrawList& list = p->lists[p->write];
             list.Reset(f.clip);
-            // The thread's batch: begun here unless the thread keeps its own (the render thread, whose frame pins what
-            // it draws until its next NewFrame, after the Render). The text system's NewFrame begins it with the
-            // frame's density and clock.
-            p->ownsBatch = !InThreadBatch();
-            if (p->ownsBatch)
+            // The thread's batch: its own (the render thread's frame), or one the queues begin - where none is open, or
+            // where this list's last one is still the latest they began (a new burst). The text system's NewFrame begins
+            // it with the frame's density and clock.
+            if (!InThreadBatch() || (ThreadBatchEpoch() == tQueueBatch && p->frames == tQueueFrames))
             {
                 if (m.desc.text)
                     m.desc.text->NewFrame({f.pixelsPerUnit, f.time});
                 else
                     BeginThreadBatch();
+                tQueueBatch = ThreadBatchEpoch();
+                ++tQueueFrames;
             }
+            p->frames = tQueueFrames;
+            // the list's own pins: what the thread's batch holds now, and what the thread pins until it is published
+            p->pins.Open();
             PainterEnv env = m.desc.env;
             env.pixelScale = f.pixelsPerUnit;
             p->painter.emplace(list, env);
@@ -224,6 +249,14 @@ namespace esia
                     Learn(*p, std::clamp(now - p->burstStart, 0.001, 1.0));
                 p->burstStart = now;
             }
+        }
+        else if (m.desc.text && p->painter->Env().text != m.desc.text->ThreadSystem())
+        {
+            // the thread let its text state go since the batch began (TextSystem::ReleaseThread: a pool between two
+            // tasks): a Painter over its new one - never one over the state that went
+            PainterEnv env = p->painter->Env();   // (a copy: emplace ends the Painter it belongs to first)
+            env.text = m.desc.text;
+            p->painter.emplace(p->lists[p->write], env);
         }
         return *p;
     }
@@ -253,9 +286,7 @@ namespace esia
         if (!p || !p->open)
             return;
         p->painter.reset();
-        if (p->ownsBatch)
-            EndThreadBatch().Release();   // never drawn
-        p->ownsBatch = false;
+        p->pins.Close().Release();   // never drawn
         p->lists[p->write].Reset(Rect(0, 0, 0, 0));
         p->open = false;
     }
@@ -263,9 +294,9 @@ namespace esia
     void DrawQueue::Clear()
     {
         Producer& p = Mine();
-        p.lists[p.write].Reset(p.lists[p.write].ClipRect());
-        p.painter.emplace(p.lists[p.write], p.painter->Env());
-        Publish(p);
+        const Rect clip = p.lists[p.write].ClipRect();   // (a copy: Reset replaces the clip stack it is on)
+        p.lists[p.write].Reset(clip);
+        Publish(p);   // an empty list (its Painter goes there)
     }
 
     void DrawQueue::SetOrder(int order)
@@ -343,12 +374,12 @@ namespace esia
                     std::swap(p->ready, p->read);
                     letGo = std::move(p->leases[p->ready]);   // the list drawn last frame
                     p->fresh = false;
-                    p->shown = true;
+                    p->shown.store(true, std::memory_order_relaxed);
                 }
             }
             letGo.Release();
             const DrawList& list = p->lists[p->read];
-            if (p->shown && !list.Empty() && (m.desc.maxAge <= 0.0 || now - p->published[p->read] <= m.desc.maxAge))
+            if (p->shown.load(std::memory_order_relaxed) && !list.Empty() && (m.desc.maxAge <= 0.0 || now - p->published[p->read] <= m.desc.maxAge))
                 m.lists.push_back(&list);
         }
         if (place == Place::Above)
@@ -362,7 +393,7 @@ namespace esia
         std::lock_guard<std::mutex> lock(impl_->mutex);
         int n = 0;
         for (const std::unique_ptr<Producer>& p : impl_->producers)
-            n += p->shown ? 1 : 0;
+            n += p->shown.load(std::memory_order_relaxed) ? 1 : 0;
         return n;
     }
 

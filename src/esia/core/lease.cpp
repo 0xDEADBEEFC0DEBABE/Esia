@@ -1,9 +1,10 @@
 // Esia - thread batches and leases (include/esia/core/lease.hpp).
 //
-// Each thread that opens a batch gets a record: its pins and whether it still runs. The thread-local pointer to it is
-// trivially destructible - nothing of Esia's runs at thread exit through C++ - and the records live in a registry, so
-// that the pins of a thread that ended with its batch open are released by the next thread that starts a batch (the
-// sweep), and text systems can tell their per-thread state of an ended thread (ThreadAlive) and reuse it.
+// Each thread that opens a batch gets a record: its pins, the PinCollectors open on it (taken out by its own thread, or
+// by another under the registry's lock) and whether it still runs. The thread-local pointer to it is trivially
+// destructible - nothing of Esia's runs at thread exit through C++ - and the records live in a registry, so that the
+// pins of a thread that ended with its batch open are released by the next thread that starts a batch (the sweep), and
+// text systems can tell their per-thread state of an ended thread (ThreadAlive) and reuse it.
 //   * Windows: a SYNCHRONIZE handle of the thread, signaled once it has ended.
 //   * Elsewhere: a pthread key whose destructor marks the record (the key is deleted when the library goes, so an
 //     unloaded library leaves no destructor behind).
@@ -43,10 +44,23 @@ namespace esia
             std::atomic<bool> exited{false};
             bool open = false;   // (the owning thread's)
             std::vector<Lease::Pin> pins;
+            // the PinCollectors open on the thread: what it pins goes into them too. Its own thread adds and reads them;
+            // another may take one out (Close), under the lock.
+            std::mutex collectorsMutex;
+            std::vector<PinCollector*> collectors;
+            std::atomic<int> collectorCount{0};   // (read without the lock at every pin)
 #if defined(_WIN32)
             HANDLE handle = nullptr;
 #endif
         };
+
+        bool Holds(const std::vector<Lease::Pin>& pins, const PinOwner* owner, const void* item)
+        {
+            for (const Lease::Pin& p : pins)
+                if (p.owner == owner && p.item == item)
+                    return true;
+            return false;
+        }
 
         thread_local ThreadRecord* tRecord = nullptr;
 
@@ -176,11 +190,26 @@ namespace esia
         }
     }
 
-    // Lease's private storage, for EndThreadBatch
+    // Lease's and PinCollector's private storage
     struct ThreadBatchAccess
     {
         static std::vector<Lease::Pin>& Pins(Lease& l) { return l.pins_; }
+        static std::vector<Lease::Pin>& Pins(PinCollector& c) { return c.pins_; }
     };
+
+    namespace
+    {
+        void Remove(ThreadRecord& r, PinCollector* c)
+        {
+            std::lock_guard<std::mutex> lock(r.collectorsMutex);
+            const auto it = std::find(r.collectors.begin(), r.collectors.end(), c);
+            if (it != r.collectors.end())
+            {
+                r.collectors.erase(it);
+                r.collectorCount.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+    }
 
     Lease& Lease::operator=(Lease&& o) noexcept
     {
@@ -248,27 +277,82 @@ namespace esia
         return l;
     }
 
-    bool PinInThreadBatch(PinOwner* owner, void* item)
+    int PinInThreadBatch(PinOwner* owner, void* item)
     {
         ThreadRecord* r = tRecord;
-        if (!r || !r->open)
-            return false;
-        for (const Lease::Pin& p : r->pins)
-            if (p.owner == owner && p.item == item)
-                return false;
-        r->pins.push_back(Lease::Pin{owner, item});
-        return true;
+        if (!r)
+            return 0;
+        int n = 0;
+        if (r->open && !Holds(r->pins, owner, item))
+        {
+            r->pins.push_back(Lease::Pin{owner, item});
+            n = 1;
+        }
+        // (a collector holds everything the batch holds - it took a pin of it when it opened, and is given what is pinned
+        // since - so where the batch holds this already, so do they; they are asked anyway: a batch is not always open)
+        if (r->collectorCount.load(std::memory_order_relaxed) > 0)
+        {
+            std::lock_guard<std::mutex> lock(r->collectorsMutex);
+            for (PinCollector* c : r->collectors)
+            {
+                std::vector<Lease::Pin>& pins = ThreadBatchAccess::Pins(*c);
+                if (!Holds(pins, owner, item))
+                {
+                    pins.push_back(Lease::Pin{owner, item});
+                    ++n;
+                }
+            }
+        }
+        return n;
     }
 
     bool ThreadBatchHolds(const PinOwner* owner, const void* item)
     {
         const ThreadRecord* r = tRecord;
-        if (!r || !r->open)
-            return false;
-        for (const Lease::Pin& p : r->pins)
-            if (p.owner == owner && p.item == item)
-                return true;
-        return false;
+        return r && r->open && Holds(r->pins, owner, item);
+    }
+
+    void PinCollector::Open()
+    {
+        Close().Release();
+        ThreadRecord& r = Record();
+        // a pin of everything the thread's batch holds: what the list draws again without a lookup comes from there
+        if (r.open)
+            for (const Lease::Pin& p : r.pins)
+                if (p.owner)
+                {
+                    p.owner->Repin(p.item);
+                    pins_.push_back(p);
+                }
+        thread_ = r.token;
+        std::lock_guard<std::mutex> lock(r.collectorsMutex);
+        r.collectors.push_back(this);
+        r.collectorCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    Lease PinCollector::Close()
+    {
+        Lease l;
+        if (thread_ == 0)
+            return l;
+        if (tRecord && tRecord->token == thread_)
+            Remove(*tRecord, this);
+        else
+        {
+            // from another thread: out of its thread's record, while the registry keeps that from being swept (a thread
+            // that ended and was swept has none any more)
+            Registry& reg = Reg();
+            std::lock_guard<std::mutex> lock(reg.mutex);
+            for (ThreadRecord* r : reg.records)
+                if (r->token == thread_)
+                {
+                    Remove(*r, this);
+                    break;
+                }
+        }
+        thread_ = 0;
+        ThreadBatchAccess::Pins(l).swap(pins_);
+        return l;
     }
 
     std::uint64_t CurrentThreadToken() { return Record().token; }

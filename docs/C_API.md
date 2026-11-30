@@ -78,8 +78,8 @@ esia_draw_queue_destroy(queue);
 
 `esia_draw_queue_set_order` (the calling thread's place), `esia_draw_queue_discard`, `esia_draw_queue_clear`,
 `esia_draw_queue_release_thread`, `esia_draw_queue_set_frame` and `max_age` take over what is automatic. The painter
-`esia_draw_queue_painter` returns is the queue's: valid until the calling thread's batch is published, never destroyed by
-the caller.
+`esia_draw_queue_painter` returns is the queue's: each call through it draws into the calling thread's batch, so one
+handle serves every thread for as long as the queue (keep it); destroying it does nothing, resetting it is refused.
 
 ## A frame
 

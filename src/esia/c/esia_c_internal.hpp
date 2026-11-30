@@ -39,15 +39,16 @@ struct esia_draw_list
 struct esia_painter
 {
     std::optional<esia::Painter> painter;
-    esia::Painter* external = nullptr;   // a painter someone else owns (a DrawQueue thread's)
+    // a queue's painter (esia_draw_queue_painter): every call draws into the calling thread's batch of it, so the handle
+    // stays good on every thread for as long as the queue - never a Painter its thread's last publish destroyed
+    esia::DrawQueue* queue = nullptr;
 };
 
 struct esia_draw_queue
 {
-    explicit esia_draw_queue(const esia::DrawQueueDesc& d) : queue(d) {}
+    explicit esia_draw_queue(const esia::DrawQueueDesc& d) : queue(d) { painter.queue = &queue; }
     esia::DrawQueue queue;
-    std::mutex mutex;   // painters
-    std::unordered_map<std::uint64_t, std::unique_ptr<esia_painter>> painters;   // by thread (CurrentThreadToken)
+    esia_painter painter;   // the one handle for every thread
 };
 
 struct esia_device

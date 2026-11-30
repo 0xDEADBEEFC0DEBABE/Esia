@@ -563,7 +563,8 @@ namespace Esia
 
         public static uint Col32(int r, int g, int b, int a = 255) => (uint)r | ((uint)g << 8) | ((uint)b << 16) | ((uint)a << 24);
 
-        /// <summary>The calling thread's painter - the whole Painter API - until its batch is published.</summary>
+        /// <summary>The queue's painter - the whole Painter API: each call through it draws into the calling thread's batch.
+        /// Good on every thread for as long as the queue (it may be kept); disposing it lets go of nothing.</summary>
         public Painter Paint() => new Painter(Native.esia_draw_queue_painter(Handle));
         public void Commit() => Native.esia_draw_queue_commit(Handle);
         /// <summary>Drops the batch being drawn.</summary>

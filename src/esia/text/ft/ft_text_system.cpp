@@ -516,6 +516,7 @@ namespace esia::text
             TextRendering pending;   // SetRendering's: each thread takes it at its next batch start
             TextRendering applied;   // what FreeType's library and the atlas are set up for (the first thread to take a
             bool appliedSet = false; // change applies it)
+            std::uint64_t appliedSerial = 0;   // the pendingSerial `applied` came with: an older one never replaces it
             const std::uint64_t serial = NextSerial();   // TileGeneration: this text system's
             std::atomic<std::uint64_t> layoutSerial{serial << 32};   // TextMetrics::layout (unique among the text systems too)
         };
@@ -530,8 +531,9 @@ namespace esia::text
             explicit FreeTypeTextSystem(SharedText& shared)
                 : shared_(shared), bitmapFaces_(shared.bitmapFaces), ft_(shared.ft), unicode_(shared.unicode), faces_(shared.faces),
                   files_(shared.files), atlas_(shared.atlas), colorAtlas_(shared.colorAtlas), fieldAtlas_(shared.fieldAtlas),
-                  fields_(shared.fields), serial_(shared.serial), rendering_(shared.pending)
+                  fields_(shared.fields), serial_(shared.serial)
             {
+                // (rendering_: Init, under the locks - SetRendering may be changing `pending` on another thread meanwhile)
             }
 
             ~FreeTypeTextSystem() override
@@ -546,7 +548,16 @@ namespace esia::text
                 {
                     std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
                     if (shared_.appliedSet)
+                    {
                         rendering_ = shared_.applied;   // a later thread: the rendering the atlas holds now
+                        pendingSerial_ = shared_.appliedSerial;
+                    }
+                    else
+                    {
+                        std::lock_guard<std::mutex> pendingLock(shared_.renderingMutex);   // the first: the one asked for
+                        rendering_ = shared_.pending;
+                        pendingSerial_ = shared_.pendingSerial.load(std::memory_order_relaxed);
+                    }
                 }
                 ApplyRendering(false);
                 RefreshFallbacks();
@@ -804,12 +815,13 @@ namespace esia::text
 
             void NewFrame(const RasterParams& params) override
             {
-                const std::uint64_t pendingSerial = shared_.pendingSerial.load(std::memory_order_acquire);
                 TextRendering pending = rendering_;
-                if (pendingSerial != pendingSerial_)
+                if (shared_.pendingSerial.load(std::memory_order_acquire) != pendingSerial_)
                 {
-                    pending = Rendering();
-                    pendingSerial_ = pendingSerial;
+                    // the rendering with its serial (changed together under the lock: ApplyRendering orders by it)
+                    std::lock_guard<std::mutex> lock(shared_.renderingMutex);
+                    pending = shared_.pending;
+                    pendingSerial_ = shared_.pendingSerial.load(std::memory_order_relaxed);
                 }
                 // This thread's batch start: its previous frame was rendered, what it pinned goes (esia/core/lease.hpp) -
                 // but for the atlases' current generations, which stay pinned unless they start over now (another
@@ -2486,6 +2498,35 @@ namespace esia::text
                 lineInfo_.push_back(li);
             }
 
+            // What a thread rasterizes into the atlas every thread shares is of the rendering the atlas holds (`applied`):
+            // a thread behind it - another took a newer one since this one's batch start - rasterizes with that one, not
+            // its own, so a key never holds an old rendering's glyph for everyone. Its own layouts follow at its next
+            // batch start. (ftMutex held: `applied` is read under it.)
+            class AtlasRendering
+            {
+            public:
+                explicit AtlasRendering(FreeTypeTextSystem& s) : s_(s), behind_(s.shared_.appliedSet && !(s.shared_.applied == s.rendering_))
+                {
+                    if (behind_)
+                    {
+                        own_ = s_.rendering_;
+                        s_.rendering_ = s_.shared_.applied;
+                    }
+                }
+                ~AtlasRendering()
+                {
+                    if (behind_)
+                        s_.rendering_ = own_;
+                }
+                AtlasRendering(const AtlasRendering&) = delete;
+                AtlasRendering& operator=(const AtlasRendering&) = delete;
+
+            private:
+                FreeTypeTextSystem& s_;
+                const bool behind_;
+                TextRendering own_{};
+            };
+
             // The atlas slot of a glyph at `emPixels` (physical pixels per em) and pen phase `phase` (quarter pixels),
             // rasterized from the unhinted outline on first use.
             // A glyph at `emPixels`, its pen `phase` quarter pixels right; yPhase >= 0: a glyph in motion (smooth motion),
@@ -2507,6 +2548,7 @@ namespace esia::text
                 if (const GlyphSlot* s = Look(atlas_, key))
                     return s;
                 std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);   // FreeType: a new glyph
+                const AtlasRendering atlasRendering(*this);
                 const bool freetype = LoadOutline(face, glyph, (float)q / 16.0f, moving) && rendering_.rasterizer == GlyphRasterizer::FreeType;
                 const Vec2 offset(0.25f * (float)phase, 0.25f * (float)std::max(yPhase, 0));
                 const bool rasterized = atlas_.Lcd() ? (freetype && RenderLcdWithFreeType(*faces_[face], phase, std::max(yPhase, 0), bitmap_)) ||
@@ -2560,12 +2602,15 @@ namespace esia::text
             // pages' kind (grayscale or sub-pixel). Faces request their size again afterwards (a size's prepared hints
             // belong to the interpreter that ran them).
             // The library's part once per change, by the first thread that starts a batch with it (`startOver`: the
-            // glyphs drawn so far go too); this thread's pens every time.
+            // glyphs drawn so far go too); this thread's pens every time. A thread that took an older change than the one
+            // applied (two changes in a row, taken by two threads in the other order) takes the applied one instead: the
+            // atlas never goes back to an older rendering.
             void ApplyRendering(bool startOver)
             {
-                const bool lcd = rendering_.subpixel != SubpixelLayout::None;
                 {
                     std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
+                    if (shared_.appliedSet && pendingSerial_ < shared_.appliedSerial)
+                        rendering_ = shared_.applied;
                     if (!shared_.appliedSet || !(shared_.applied == rendering_))
                     {
                         FT_UInt interpreter = rendering_.interpreter == TrueTypeInterpreter::V35 ? TT_INTERPRETER_VERSION_35 : TT_INTERPRETER_VERSION_40;
@@ -2579,15 +2624,18 @@ namespace esia::text
                         // and has no filters: the call fails and changes nothing
                         const FT_LcdFilter filters[] = {FT_LCD_FILTER_DEFAULT, FT_LCD_FILTER_LIGHT, FT_LCD_FILTER_NONE};
                         FT_Library_SetLcdFilter(ft_, filters[(int)rendering_.lcdFilter]);
-                        atlas_.Reformat(lcd ? TextureFormat::RGBA8 : TextureFormat::Alpha8, lcd ? TextureFlags_LcdCoverage : TextureFlags_None);
+                        const bool subpixel = rendering_.subpixel != SubpixelLayout::None;
+                        atlas_.Reformat(subpixel ? TextureFormat::RGBA8 : TextureFormat::Alpha8, subpixel ? TextureFlags_LcdCoverage : TextureFlags_None);
                         if (startOver && shared_.appliedSet)
                             atlas_.StartOver();
                         shared_.applied = rendering_;
+                        shared_.appliedSerial = std::max(shared_.appliedSerial, pendingSerial_);
                         shared_.appliedSet = true;
                     }
                 }
                 // hinting across: the classic interpreter, the autohinter (not for LCD targets: it leaves stems alone
                 // across there, so color fringes stay even)
+                const bool lcd = rendering_.subpixel != SubpixelLayout::None;
                 const bool both = (rendering_.hinting == Hinting::Auto && !lcd) ||
                                   (rendering_.hinting == Hinting::Full && rendering_.interpreter == TrueTypeInterpreter::V35);
                 wholePixelPens_ = both || HintedAdvances();
@@ -2728,6 +2776,7 @@ namespace esia::text
                 if (const GlyphSlot* s = Look(atlas_, key))
                     return s;
                 std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
+                const AtlasRendering atlasRendering(*this);
                 (void)LoadOutline(face, glyph, (float)q / 16.0f, moving);
                 if (!RasterizeGrown(outline_, Vec2(0.25f * (float)phase, 0.25f * (float)std::max(yPhase, 0)), (float)widthQ / 8.0f, bitmap_))
                     bitmap_ = GlyphBitmap{};

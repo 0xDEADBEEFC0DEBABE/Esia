@@ -23,7 +23,8 @@
 //     background list;
 //   * the frame's size, pixel density and clock come from the DrawData Compose composes into (SetFrame overrides it);
 //   * threads draw in the order they first drew (SetOrder changes a thread's place); a thread that ended is dropped
-//     (ReleaseThread drops the calling one at once); DrawQueueDesc::maxAge takes held drawings down after a while.
+//     (ReleaseThread drops the calling one at once); DrawQueueDesc::maxAge takes held drawings down after a while;
+//   * a thread may draw into several queues: each list keeps the glyph pages it draws from for as long as it is up.
 //
 // Lifetime: the lists Compose adds stay valid until the next Compose. Destroy the queue after every thread stopped
 // drawing through it and the last Render using its lists returned, and before the text system and atlases it uses.

@@ -151,9 +151,10 @@ namespace
         return env;
     }
 
-    // a painter's C++ object, or null (no painter, or one never reset onto a list)
-    Painter* P(esia_painter* p) { return !p ? nullptr : p->external ? p->external : p->painter ? &*p->painter : nullptr; }
-    const Painter* P(const esia_painter* p) { return !p ? nullptr : p->external ? p->external : p->painter ? &*p->painter : nullptr; }
+    // a painter's C++ object, or null (no painter, or one never reset onto a list); a queue's: the calling thread's (its
+    // batch begun if none is open)
+    Painter* P(esia_painter* p) { return !p ? nullptr : p->queue ? &p->queue->Paint() : p->painter ? &*p->painter : nullptr; }
+    const Painter* P(const esia_painter* p) { return !p ? nullptr : p->queue ? &p->queue->Paint() : p->painter ? &*p->painter : nullptr; }
 
     void Out(esia_vec2* out, Vec2 v)
     {
@@ -714,6 +715,11 @@ ESIA_C_API void esia_painter_reset(esia_painter* painter, esia_draw_list* list, 
 {
     if (!painter)
         return;
+    if (painter->queue)
+    {
+        SetError("esia_painter_reset: a queue's painter draws into the calling thread's batch of it");
+        return;
+    }
     ESIA_C_GUARD_BEGIN
     painter->painter.reset();
     if (list)
@@ -721,7 +727,11 @@ ESIA_C_API void esia_painter_reset(esia_painter* painter, esia_draw_list* list, 
     ESIA_C_GUARD_END_VOID
 }
 
-ESIA_C_API void esia_painter_destroy(esia_painter* painter) { delete painter; }
+ESIA_C_API void esia_painter_destroy(esia_painter* painter)
+{
+    if (painter && !painter->queue)   // (a queue's painter is the queue's: nothing to do)
+        delete painter;
+}
 
 #define ESIA_C_STYLE(var, in)                                                                                                     \
     Style var;                                                                                                                    \

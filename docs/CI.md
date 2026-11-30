@@ -37,13 +37,19 @@ artifact has `vulkaninfo --summary` and `eglinfo -B`.
 
 | Job | Runs |
 | --- | --- |
-| `linux-clang-tsan` | the `linux-clang-tsan` preset (clang 18 + lld, `-fsanitize=thread`, RelWithDebInfo) with OpenGL and Vulkan; `ctest`: `esia_thread_tests` (thread batches and leases, atlas generations and pins, text from four threads at once, the DrawQueue under three drawing threads, text stress while the atlas starts over), the C API's tests with its queue on lavapipe and llvmpipe, the text goldens. A report fails the test (`TSAN_OPTIONS=halt_on_error=1`) |
+| `linux-clang-tsan` | the `linux-clang-tsan` preset (clang 18 + lld, `-fsanitize=thread`, RelWithDebInfo) with OpenGL and Vulkan; `ctest`: `esia_thread_tests` (thread batches and leases, atlas generations and pins, pin collectors, text from four threads at once, the DrawQueue under three drawing threads, text stress while the atlas starts over, one thread drawing into six queues, lists that stay up while the atlas starts over, a thread behind a rendering change; and the randomized stress tests of `test_thread_stress.cpp`, 3 s each), the C API's tests with its queue on lavapipe and llvmpipe, the text goldens. A report fails the test (`TSAN_OPTIONS=halt_on_error=1`) |
+| `linux-clang-asan` | the `linux-clang-asan` preset (AddressSanitizer + UndefinedBehaviorSanitizer, `-fno-sanitize-recover=undefined`): the same tests and `esia_render_tests` - a use after free, an overflow, a leak or undefined behavior fails the test |
 
 It runs on pull requests that change `include/esia/{c,core,render,text}`, `src/esia/{c,core,render,text}`,
-`tests/c_api`, `tests/threads`, the presets or the workflow, and by hand; not on pushes to `main`. The sanitizers'
+`tests/c_api`, `tests/threads`, `tests/render`, `tests/esia_test.cpp`, the presets or the workflow, and by hand; not on
+pushes to `main`. `ESIA_STRESS_SECONDS` sets how long each stress test runs (1 s by default, 3 s here) and
+`ESIA_STRESS_SEED` its seed (printed by each run). The sanitizers'
 runtimes are `libclang-rt-18-dev` (clang only recommends it, and the job installs with `--no-install-recommends`). The
 runner's kernel lays the address space out with 32 random bits, more than ThreadSanitizer's shadow memory allows: the
-job sets `vm.mmap_rnd_bits=28` first.
+job sets `vm.mmap_rnd_bits=28` first. The tests' default suppressions (`__tsan_default_suppressions` in
+`tests/esia_test.cpp`) drop reports with a frame in Mesa's lavapipe or llvmpipe: they are not built with the sanitizer,
+their worker threads hand work over through futexes it does not see, and it took lavapipe's own `memcpy` / `memset` in
+two of them for a race (once in 79 local runs). `TSAN_OPTIONS=suppressions=<file>` adds more.
 
 ### Windows (`windows.yml`, windows-2022)
 
