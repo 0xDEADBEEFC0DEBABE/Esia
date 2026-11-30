@@ -46,6 +46,7 @@ EsiaGUI is this repository with the widget layer added: it shares Esia's history
 | Text (`src/esia/text`) | analytic glyph rasterizer, glyph atlas, FreeType + HarfBuzz text system (bundled or the system's) with FreeType's rendering to choose from (hinting: light, the fonts' own with the v35 or v40 interpreter, the autohinter; its rasterizer, stem darkening, whole-pixel advances), sub-pixel (LCD) antialiasing from either rasterizer (dual-source blending on every backend but Direct3D 9, following the window's monitor on Windows), multi-channel distance fields (MTSDF, made by Esia: overlapping contours resolved, sharp corners at any scale) for large and transformed text and for text with any Painter material - outlines, glows, shadows, gradients, glass, weight - in one draw, hinted text that moves smoothly (drawn unhinted at quarter pixels while it moves, settling into its hinting when it stops), a halo that keeps text legible where the backdrop comes close to its color, system font lookup with fallback chains for every major script, color emoji from bitmap strikes (sbix, CBDT) and COLR fonts (gradients, transforms, composite modes), text outlines (glyphs grown by exact distance), bitmap fonts (BDF, PCF, Windows FNT / FON, pixel for pixel) |
 | SVG (`src/esia/svg`) | SVG files parsed once and rasterized at the size they are drawn, into texture pages: paths and the basic shapes, fills, strokes (caps, joins, dashes), gradients, clip paths, opacity, CSS, `use` and `symbol`; exact area coverage, overlapping contours and both fill rules resolved in the sweep; a monochrome icon as one mask drawn in any color; `svg::Draw` on the Painter's pixel grid |
 | Backends (`src/esia/rhi/<name>`) | DirectX (Direct3D 9 / 10 / 11 / 12, in `rhi/directx`), OpenGL 3.3 / OpenGL ES 3.0, Vulkan 1.1+, Metal; and `rhi/null`, a device without a GPU that records the command stream and checks the call rules |
+| C API, C# (`src/esia/c`, `bindings/csharp`) | ([C_API.md](docs/C_API.md)) the render class as one shared library with a C ABI - `esia.dll`, `libesia.so`, `libesia.dylib`: devices (headless, or the host's Direct3D 11 / 12, OpenGL, Vulkan or Metal device, or a Win32 window surface), the renderer, text, textures, the Painter, SVG; the same draw lists and pixels as the C++ API (tested byte for byte on every backend). C# bindings (`Esia.NET`, netstandard2.1) and a WinForms example |
 | Platform | layers as libraries for Win32 (`src/esia/platform/win32`, [PLATFORM_WIN32.md](docs/PLATFORM_WIN32.md)), X11 (`src/esia/platform/x11`) and Android (`src/esia/platform/android`); the example's own frames on AppKit (macOS) and UIKit (iOS) |
 | Example | `glass_window`: the whole path (platform input, core, renderer, RHI, swap chain) in a window, on every system |
 
@@ -133,6 +134,11 @@ layout, drawing with a `Painter` on a window's draw list -, `Context::EndFrame`,
 on the core alone). The core's model, its items and how a widget is made on it are in [UI_CORE.md](docs/UI_CORE.md);
 the Win32 layer in [PLATFORM_WIN32.md](docs/PLATFORM_WIN32.md). In a debug build, the core reports ids two items share
 and items laid out of view ([UI_CORE.md](docs/UI_CORE.md) section 16).
+
+From C, C# and other languages: the shared library `esia_c` (`esia.dll`, `libesia.so`, `libesia.dylib`; built by
+default, option `ESIA_C_API`) and `include/esia/c/esia.h`; C# references `bindings/csharp/Esia.NET` and loads the
+library from next to the application. [C_API.md](docs/C_API.md) has the conventions, the threads, every host and an
+example in C and in C#; `examples/csharp/HelloEsia` is a WinForms window drawn with it.
 
 ## Running the example
 
@@ -347,6 +353,7 @@ the commit for `main` and delete the branch.
 * [UI_CORE.md](docs/UI_CORE.md): the UI core (input, hit testing, layout, windows, scrolling, popups, debug checks)
   and how widgets are made on it.
 * [PLATFORM_WIN32.md](docs/PLATFORM_WIN32.md): the Win32 platform layer and `glass_window`.
+* [C_API.md](docs/C_API.md): the C API (`esia_c`) and the C# bindings.
 * [REWRITE_STATUS.md](docs/REWRITE_STATUS.md): what is done and verified, known issues, next steps (the record from
   before the split names EsiaGUI's widgets and examples too).
 * [backends/README.md](docs/backends/README.md): how to write and test an RHI backend.
@@ -363,7 +370,7 @@ the commit for `main` and delete the branch.
    SDL, and inline IME composition on Linux and Android.
 3. Performance: fewer render-pass breaks per backdrop capture on tile-based GPUs; FX feature variants on Vulkan and
    OpenGL (the specialization constant is already in the shader library).
-4. An API reference; vcpkg and Conan ports.
+4. An API reference; vcpkg and Conan ports; a NuGet package of the C# bindings with the native libraries.
 5. Android on real phones (Adreno, Mali GPUs; Android before 15), the Vulkan validation layer in debug APKs.
 
 Known issues (no device-loss handling yet; sRGB targets blend in linear light) are in
