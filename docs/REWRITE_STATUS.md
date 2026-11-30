@@ -187,6 +187,7 @@ shared their scroll state, menus too long for the display or creeping by a fract
 window, the wheel changing areas halfway, a field pushing the button after it out of view, a selection that stayed
 on a row index.
 
+* [Drawing from any thread](#drawing-from-any-thread)
 * [C API and C# bindings](#c-api-and-c-bindings)
 * [Blur layers](#blur-layers)
 * [Several strokes as one shape](#several-strokes-as-one-shape)
@@ -237,6 +238,54 @@ on a row index.
 * [8. Round 1: the core](#8-round-1-the-core)
 * [9. Next](#9-next)
 
+## Drawing from any thread
+
+Any thread draws - shapes, text, glass, glows, SVG - and the render thread draws it in its next frame, with nothing to
+set up (2026-11-30, [THREADING.md](THREADING.md)).
+
+### What changed
+
+* `esia/core/lease.hpp`: thread batches and leases. A lookup inside a thread's batch pins the glyph-atlas generation it
+  returns slots from; a batch ends at its thread's next batch start (its pins released: the frame contract) or is handed
+  over as a `Lease`, released after the Render that drew its lists. A pin of a current generation stays from one batch
+  to the next while nothing starts the atlas over (`PinOwner::KeepPin`): no lock in a frame that adds no glyph. Threads
+  that end with a batch open are swept (a thread handle on Windows, a pthread key elsewhere).
+* `text::GlyphAtlas`: generations - a start-over rewinds in place when nothing pins the current one (one thread:
+  always, exactly as before), else freezes it and starts on new pages; a frozen generation goes with its last pin, and
+  may outlive its atlas.
+* The FreeType text system from any thread: `SharedText` (FreeType under one recursive lock - glyph misses, font loads,
+  bitmap-font layouts -, an append-only face list, the fallbacks, the rendering, the atlases) and a `FreeTypeTextSystem`
+  per thread (layouts and placed quads, smooth-motion history, draw memo, front caches of the atlases, scratch), found by
+  `ThreadedTextSystem` through thread-local entries; a Painter finds its thread's once (`TextSystem::ThreadSystem`).
+  `TextSystem::ReleaseThread`; slots of ended threads go to new ones.
+* `esia::DrawQueue` (`esia/render/draw_queue.hpp`): one object for every thread, a triple buffer per drawing thread,
+  batches published whole - automatically at the next burst after a pause, or by `Commit` - and composed above or below
+  a `DrawData` by the render thread; Dear ImGui's `ImDrawList` calls (`AddRect`, `AddText` ..., `Col32`); `SetOrder`,
+  `SetFrame`, `maxAge`, `Discard`, `Clear`, `ReleaseThread`. Before the first `Compose` its frame has no bounds.
+* The C API 1.1: `esia_draw_queue_*`, `esia_renderer_render_queue`; C#: `DrawQueue`, `Renderer.Render(queue, ...)`.
+
+### Verified
+
+* Single-thread cost: rcbench, 7 alternated rounds of 600 frames on Direct3D 11 against the build without threads:
+  `labels` +0.1 %, `movinglabels` -0.2 %, `text` 0.0 %, `widgets` +0.3 %, the scenes of many targets within their
+  runs' spread. (Pinning at every reuse cost 4-9 % first; pinning once a batch, a Painter's thread state found once and
+  pins kept from batch to batch brought it back.)
+* Pixels: the 45 conformance scenes, 3 frames each, byte for byte the same as main on Direct3D 9, 10, 11, 12, OpenGL,
+  OpenGL ES and Vulkan (314 images).
+* `esia_thread_tests` 8 / 8: start-overs with and without pins, kept pins, ended threads' pins, a generation outliving
+  its atlas, four threads drawing text with the pixels of one, whole batches only through the queue while three
+  threads draw, text stress while the atlas starts over every few frames.
+* `CApi.RendersAsCppDrawQueue` (every backend's `esia_c_api_render_<backend>`): two threads through the C API's queue,
+  two through `esia::DrawQueue`, the same pixels on all seven; `esia_csharp_check`: the C# queue against C.
+* ctest 55 / 55 (Debug, clang-cl, every Windows backend, the C# check on); MSVC `/W4 /WX`; the GNU flags on every
+  changed C++ file; the C files as C99, the header as C89.
+
+### Not done
+
+* The `Context` building a frame while the render thread renders the last one (frames in flight): it stays on one
+  thread.
+* One worker pool for distance fields and large SVG drawings.
+
 ## C API and C# bindings
 
 Esia from C, C# and every language that calls C (2026-11-30): the render class behind a C ABI in one shared library,
@@ -275,7 +324,8 @@ and C# bindings on it ([C_API.md](C_API.md)).
 ### Not done
 
 * The UI core (`Context`) and EsiaGUI's widgets: the C API is the render class.
-* Text drawn from any thread and a queue handing other threads' drawing to the render thread (being designed).
+* Text drawn from any thread and a queue handing other threads' drawing to the render thread: done since
+  ([Drawing from any thread](#drawing-from-any-thread)).
 * A NuGet package with every platform's native library; HDR and Direct3D 12 in `esia_win32_surface`.
 
 ## Blur layers
