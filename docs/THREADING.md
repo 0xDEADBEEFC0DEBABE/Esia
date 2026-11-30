@@ -25,8 +25,8 @@ The same from C (`esia_draw_queue_*`, `esia_renderer_render_queue`) and C# (`Dra
 
 | | By itself | To take it over |
 | --- | --- | --- |
-| A thread's batch | begins with its first call | `Commit()` publishes it at once - the lowest latency: call it where a tick's drawing ends. From then on that thread's batches end only at its commits |
-| Publishing | when the thread's next burst of drawing begins after a pause (the queue learns the thread's rhythm): a thread that draws every tick shows each tick's drawing from its next tick on | `Commit()` - a thread that draws only once, or now and then, commits, or its last drawing waits for its next; `Discard()` drops the batch being drawn; `Clear()` takes the thread's drawing down |
+| A thread's batch | begins with its first call | `Commit()` publishes it at once - the lowest latency: call it where a tick's drawing ends. From then on that thread's batches end only at its commits (a `Commit()` before the thread draws only sets that) |
+| Publishing | when the thread's next burst of drawing begins after a pause - a quarter of the thread's tick, measured from the end of its last call (the queue learns the thread's rhythm): a thread that draws every tick shows each tick's drawing from its next tick on. A thread stalled longer than that in the middle of its drawing (a busy machine) publishes that tick in two parts | `Commit()` - exact: a tick is never split. A thread that draws only once, or now and then, commits, or its last drawing waits for its next; `Discard()` drops the batch being drawn; `Clear()` takes the thread's drawing down |
 | What is drawn | each thread's latest *whole* batch, never half of one, until a newer one comes: a thread that stops drawing leaves its last drawing up | `DrawQueueDesc::maxAge`: drawing older than that is not drawn; `Clear()` |
 | The render thread's own drawing | drawn in the same frame (Dear ImGui's background-list case) | - |
 | Order between threads | the order they first drew in | `SetOrder(n)` (ascending; the default 0, then first come) |

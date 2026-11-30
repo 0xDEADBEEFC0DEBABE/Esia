@@ -15,6 +15,7 @@
 #include "esia/svg/svg.hpp"
 #include "esia/text/freetype.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cinttypes>
 #include <cstddef>
@@ -487,6 +488,7 @@ ESIA_TEST(CApi, RendersAsCppDrawQueue)
         for (int k = 0; k < 2; ++k)
         {
             threads.emplace_back([&, k] {
+                esia_draw_queue_commit(cq);   // (before drawing: this thread's batches end at its commits only)
                 esia_c_test_queue(cq, k);
                 esia_draw_queue_commit(cq);
                 ++drawn;
@@ -494,6 +496,7 @@ ESIA_TEST(CApi, RendersAsCppDrawQueue)
                     std::this_thread::yield();
             });
             threads.emplace_back([&, k] {
+                cppq->Commit();
                 QueueDrawingCpp(*cppq, k);
                 cppq->Commit();
                 ++drawn;
@@ -534,6 +537,18 @@ ESIA_TEST(CApi, RendersAsCppDrawQueue)
             ESIA_CHECK(esia_device_read_pixels(cDevice, cTarget, 0, 0, 320, 240, cPixels.data(), cPixels.size()) == ESIA_TRUE);
             ESIA_CHECK(h.device->ReadPixels(h.target, rhi::IRect{0, 0, 320, 240}, cppPixels));
             ESIA_CHECK(cPixels == cppPixels);
+            if (cPixels.size() == cppPixels.size() && cPixels != cppPixels)
+            {
+                std::size_t n = 0, first = 0;
+                int most = 0;
+                for (std::size_t b = 0; b < cPixels.size(); ++b)
+                    if (const int d = std::abs((int)cPixels[b] - (int)cppPixels[b]); d > 0)
+                    {
+                        first = n++ == 0 ? b : first;
+                        most = std::max(most, d);
+                    }
+                std::printf("  %s: %zu bytes differ, at most by %d, the first at pixel (%zu, %zu)\n", name, n, most, (first / 4) % 320, (first / 4) / 320);
+            }
             // and both threads' drawing shows - drawn before the first frame - over the background (20, 20, 26): inside
             // each thread's filled card (30, 42, 58), clear of what is drawn on it
             for (const int y : {100, 212})

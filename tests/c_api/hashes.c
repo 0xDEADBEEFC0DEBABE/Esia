@@ -46,6 +46,7 @@ static int QueueHash(esia_textures* textures, esia_text* text, esia_font font)
     qd.text = text;
     qd.font = font;
     queue = esia_draw_queue_create(&qd);
+    esia_draw_queue_commit(queue); /* before drawing: this thread's batches end at its commits only */
     esia_c_test_queue(queue, 0);
     esia_c_test_queue(queue, 1);
     esia_draw_queue_commit(queue);

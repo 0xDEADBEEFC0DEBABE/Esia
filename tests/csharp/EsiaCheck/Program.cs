@@ -136,6 +136,7 @@ internal static class Program
         using (var background = new DrawList())
         using (var painter = new Painter())
         {
+            queue.Commit();   // before drawing: this thread's batches end at its commits only
             QueueDrawing(queue, 0);
             QueueDrawing(queue, 1);
             queue.Commit();

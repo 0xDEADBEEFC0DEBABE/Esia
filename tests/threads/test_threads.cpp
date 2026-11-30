@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -304,9 +305,12 @@ ESIA_TEST(Threads, DrawQueueHandsOverWholeBatches)
     std::atomic<bool> stop{false};
     std::atomic<int> batches{0};
     std::vector<std::thread> producers;
-    // two threads that publish each tick themselves, one that relies on the pauses between its bursts
+    // Two threads that publish each tick themselves (committing before they draw: whole batches from the first on), one
+    // that relies on the pauses between its bursts - which a stall in the middle of a burst (a busy machine) splits.
     for (int k = 0; k < 3; ++k)
         producers.emplace_back([&, k] {
+            if (k < 2)
+                queue.Commit();
             while (!stop.load())
             {
                 for (int i = 0; i < kShapes; ++i)
@@ -325,7 +329,13 @@ ESIA_TEST(Threads, DrawQueueHandsOverWholeBatches)
         queue.Compose(dd);
         for (const DrawList* l : dd.lists)
         {
-            ESIA_CHECK(l->Quads().size() == (std::size_t)kShapes);   // a whole batch: never half of one
+            // whose: the threads' rows are 20 apart
+            const std::size_t n = l->Quads().size();
+            const int k = n ? (int)std::lround(l->Quads()[0].rect[1] / 20.0f) : -1;
+            if (k == 2)
+                ESIA_CHECK(n > 0 && n <= (std::size_t)kShapes);   // a burst, or part of one
+            else
+                ESIA_CHECK(n == (std::size_t)kShapes);   // a whole batch: never half of one
             ++composed;
         }
         ESIA_CHECK(renderer.Render(dd, &t.textures, device.target));
@@ -343,7 +353,7 @@ ESIA_TEST(Threads, DrawQueueHandsOverWholeBatches)
     queue.Compose(dd);
     bool own = false;
     for (const DrawList* l : dd.lists)
-        own = own || l->Quads().size() != (std::size_t)kShapes;
+        own = own || (!l->Quads().empty() && l->Quads()[0].rect[1] > 150.0f);   // (its text at y 200)
     ESIA_CHECK(own);
     ESIA_CHECK(renderer.Render(dd, &t.textures, device.target));
     // the producers ended: dropped at the next sweep (once a second), their drawing with them

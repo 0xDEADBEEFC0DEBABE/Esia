@@ -109,32 +109,54 @@ namespace esia
     {
         // the batch a burst starts after a pause: its last one is complete
         double Pause(const DrawQueue::Producer& p) { return std::max(0.001, 0.25 * p.interval); }
+
+        // Publishes the batch being drawn (the thread's mode stays: the automatic mode's hand-overs, the render thread's
+        // own batch, Clear).
+        void Publish(DrawQueue::Producer& p)
+        {
+            p.painter.reset();
+            Lease lease = p.ownsBatch ? EndThreadBatch() : Lease{};
+            p.ownsBatch = false;
+            {
+                std::lock_guard<std::mutex> lock(p.mutex);
+                std::swap(p.write, p.ready);
+                p.leases[p.ready] = std::move(lease);   // (that slot's lease was let go when its batch began)
+                p.published[p.ready] = Now();
+                p.fresh = true;
+            }
+            p.open = false;
+        }
     }
 
-    // The calling thread's producer with a batch open: registered on its first call; in the automatic mode a call after
-    // a pause publishes the batch drawn before it first.
+    DrawQueue::Producer& DrawQueue::Me()
+    {
+        Impl& m = *impl_;
+        if (Producer* p = Cached(m.serial))
+            return *p;
+        auto made = std::make_unique<Producer>();
+        Producer* p = made.get();
+        p->thread = CurrentThreadToken();
+        {
+            std::lock_guard<std::mutex> lock(m.mutex);
+            p->index = m.nextIndex++;
+            m.producers.push_back(std::move(made));
+        }
+        tProducers[tNext++ & 3u] = CacheEntry{m.serial, p};
+        return *p;
+    }
+
+    // The calling thread's producer with a batch open. In the automatic mode a call after a pause publishes the batch
+    // drawn before it first.
     DrawQueue::Producer& DrawQueue::Mine()
     {
         Impl& m = *impl_;
-        Producer* p = Cached(m.serial);
-        if (!p)
-        {
-            auto made = std::make_unique<Producer>();
-            p = made.get();
-            p->thread = CurrentThreadToken();
-            {
-                std::lock_guard<std::mutex> lock(m.mutex);
-                p->index = m.nextIndex++;
-                m.producers.push_back(std::move(made));
-            }
-            tProducers[tNext++ & 3u] = CacheEntry{m.serial, p};
-        }
+        Producer* p = &Me();
         double now = 0.0;
         if (!p->explicitCommits)
         {
             now = Now();
             if (p->open && p->lastCall > 0.0 && now - p->lastCall > Pause(*p))
-                Commit();   // a new burst: the last one is complete (Commit keeps the automatic mode for this call)
+                Publish(*p);   // a new burst: the last one is complete
             p->lastCall = now;
         }
         if (!p->open)
@@ -179,20 +201,17 @@ namespace esia
 
     void DrawQueue::Commit()
     {
-        Producer* p = Cached(impl_->serial);
-        if (!p || !p->open)
-            return;
-        p->painter.reset();
-        Lease lease = p->ownsBatch ? EndThreadBatch() : Lease{};
-        p->ownsBatch = false;
-        {
-            std::lock_guard<std::mutex> lock(p->mutex);
-            std::swap(p->write, p->ready);
-            p->leases[p->ready] = std::move(lease);   // (that slot's lease was let go when its batch began)
-            p->published[p->ready] = Now();
-            p->fresh = true;
-        }
-        p->open = false;
+        Producer& p = Me();
+        p.explicitCommits = true;   // this thread's batches end only at its commits from now on
+        if (p.open)
+            Publish(p);
+    }
+
+    void DrawQueue::Done()
+    {
+        // (a long call - a glyph's first rasterization - is no pause)
+        if (Producer* p = Cached(impl_->serial); p && !p->explicitCommits)
+            p->lastCall = Now();
     }
 
     void DrawQueue::Discard()
@@ -211,11 +230,9 @@ namespace esia
     void DrawQueue::Clear()
     {
         Producer& p = Mine();
-        const bool explicitCommits = p.explicitCommits;
         p.lists[p.write].Reset(p.lists[p.write].ClipRect());
         p.painter.emplace(p.lists[p.write], p.painter->Env());
-        Commit();
-        p.explicitCommits = explicitCommits;
+        Publish(p);
     }
 
     void DrawQueue::SetOrder(int order)
@@ -250,11 +267,7 @@ namespace esia
         const double now = Now();
         // the render thread's own drawing: this frame
         if (Producer* mine = Cached(m.serial); mine && mine->open)
-        {
-            const bool explicitCommits = mine->explicitCommits;
-            Commit();
-            mine->explicitCommits = explicitCommits;
-        }
+            Publish(*mine);
         {
             std::lock_guard<std::mutex> lock(m.mutex);
             if (!m.frameSet)
@@ -336,13 +349,18 @@ namespace esia
         }
     }
 
-    void DrawQueue::AddLine(Vec2 a, Vec2 b, std::uint32_t col, float thickness) { Paint().Line(a, b, thickness, Color::FromRgba8(col)); }
+    void DrawQueue::AddLine(Vec2 a, Vec2 b, std::uint32_t col, float thickness)
+    {
+        Paint().Line(a, b, thickness, Color::FromRgba8(col));
+        Done();
+    }
 
     void DrawQueue::AddRect(Vec2 min, Vec2 max, std::uint32_t col, float rounding, int flags, float thickness)
     {
         float r[4];
         Radii(rounding, flags, r);
         Paint().Rect(Rect(min, max), Style().Radius(r[0], r[1], r[2], r[3]).Stroke(thickness, Color::FromRgba8(col), 0.5f));
+        Done();
     }
 
     void DrawQueue::AddRectFilled(Vec2 min, Vec2 max, std::uint32_t col, float rounding, int flags)
@@ -356,30 +374,35 @@ namespace esia
             Paint().FillRound(Rect(min, max), r[0], c);
         else
             Paint().Rect(Rect(min, max), Style().Radius(r[0], r[1], r[2], r[3]).Fill(c));
+        Done();
     }
 
     void DrawQueue::AddCircle(Vec2 center, float radius, std::uint32_t col, int segments, float thickness)
     {
         (void)segments;
         Paint().Ring(center, radius, thickness, Style().Fill(Color::FromRgba8(col)));
+        Done();
     }
 
     void DrawQueue::AddCircleFilled(Vec2 center, float radius, std::uint32_t col, int segments)
     {
         (void)segments;
         Paint().Circle(center, radius, Style().Fill(Color::FromRgba8(col)));
+        Done();
     }
 
     void DrawQueue::AddTriangle(Vec2 a, Vec2 b, Vec2 c, std::uint32_t col, float thickness)
     {
         const Vec2 pts[3] = {a, b, c};
         Paint().Polygon(pts, 3, Style().Stroke(thickness, Color::FromRgba8(col), 0.5f));
+        Done();
     }
 
     void DrawQueue::AddTriangleFilled(Vec2 a, Vec2 b, Vec2 c, std::uint32_t col)
     {
         const Vec2 pts[3] = {a, b, c};
         Paint().Polygon(pts, 3, Style().Fill(Color::FromRgba8(col)));
+        Done();
     }
 
     void DrawQueue::AddPolyline(const Vec2* points, int count, std::uint32_t col, int flags, float thickness)
@@ -390,6 +413,7 @@ namespace esia
             Paint().Polygon(points, count, Style().Stroke(thickness, Color::FromRgba8(col), 0.5f));
         else
             Paint().Polyline(points, count, thickness, Color::FromRgba8(col));
+        Done();
     }
 
     void DrawQueue::AddText(Vec2 pos, std::uint32_t col, std::string_view text) { AddText(impl_->desc.font, pos, col, text); }
@@ -399,6 +423,7 @@ namespace esia
         if (font.id == 0 || !impl_->desc.text)
             return;
         Paint().Text(pos, font, Color::FromRgba8(col), text);
+        Done();
     }
 
     void DrawQueue::AddText(text::FontRef font, float size, Vec2 pos, std::uint32_t col, std::string_view text)

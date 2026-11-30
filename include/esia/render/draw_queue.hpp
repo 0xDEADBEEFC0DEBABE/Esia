@@ -70,7 +70,8 @@ namespace esia
         // ---- any thread: its own drawing
         DrawList& List();      // the calling thread's list (its batch begins here if none is open)
         Painter& Paint();      // a Painter over it, with DrawQueueDesc::env
-        void Commit();         // publishes the calling thread's batch now; its batches end only here from then on
+        void Commit();         // publishes the calling thread's batch now; its batches end only here from then on (a
+                               // Commit before drawing only sets that)
         void Discard();        // drops the batch being drawn (nothing published)
         void Clear();          // publishes nothing: the calling thread's drawing goes
         void SetOrder(int order);   // the calling thread's place among the others (ascending; default 0, then first come)
@@ -117,7 +118,9 @@ namespace esia
         struct Producer;   // (one per drawing thread)
 
     private:
-        Producer& Mine();   // the calling thread's, its batch begun
+        Producer& Me();     // the calling thread's (registered on its first call)
+        Producer& Mine();   // ... its batch begun
+        void Done();        // an ImDrawList call ended: the automatic mode's pauses count from there
 
         struct Impl;
         std::unique_ptr<Impl> impl_;

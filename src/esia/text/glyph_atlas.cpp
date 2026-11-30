@@ -77,8 +77,9 @@ namespace esia::text
         constexpr std::uint32_t Kind(TextureFormat format, std::uint32_t flags) { return (std::uint32_t)format | (flags << 8); }
     }
 
+    // (not make_shared: its control block compares type_info, which MinGW's libstdc++ then defines twice)
     GlyphAtlas::GlyphAtlas(TextureRegistry& textures, const GlyphAtlasDesc& desc)
-        : textures_(textures), desc_(desc), shared_(std::make_shared<Shared>()), kind_(Kind(desc.format, desc.flags))
+        : textures_(textures), desc_(desc), shared_(new Shared()), kind_(Kind(desc.format, desc.flags))
     {
         shared_->textures = &textures_;
         current_ = new Generation();
