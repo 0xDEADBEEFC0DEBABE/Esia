@@ -71,6 +71,7 @@ add_library(esia_core STATIC
     core/debug.cpp
     core/items.cpp
     core/layout.cpp
+    core/lease.cpp
     core/state.cpp
     core/draw_list.cpp
     core/input.cpp
