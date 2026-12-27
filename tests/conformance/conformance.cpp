@@ -170,40 +170,62 @@ namespace
         return r.pass ? Result::Pass : Result::Fail;
     }
 
-    // CopyTexture to another position: half of the target into a second texture (the backdrop copy's usage and raw
-    // format) at an offset, a multisampled target resolved on the way, read back and compared with `image`, the
-    // target's own pixels. The renderer copies each capture to its own position, so only this check moves one.
-    Result CheckCopy(const Scene& scene, rhi::Device& dev, rhi::Texture target, const testkit::Image& image, std::string& detail)
+    // A partial copy must leave the rest of the destination unchanged. Distinct rows expose vertical
+    // flips even when reading the copied rectangle alone would give exactly the expected pixels.
+    Result CheckCopyAt(const Scene& scene, rhi::Device& dev, rhi::Texture target, const testkit::Image& image, std::string& detail, bool offset)
     {
         const rhi::IRect src{13, 19, 13 + scene.width / 2, 19 + scene.height / 2};
-        const int dstX = scene.width - src.Width() - 3, dstY = scene.height - src.Height() - 11;
+        const int dstX = offset ? scene.width - src.Width() - 3 : src.x0;
+        const int dstY = offset ? scene.height - src.Height() - 11 : src.y0;
         rhi::TextureDesc d;
         d.width = scene.width;
         d.height = scene.height;
         d.format = rhi::RawFormat(scene.format);
         d.usage = rhi::TextureUsage_Sampled | rhi::TextureUsage_CopyDst;
         d.debugName = "copy-check";
-        const rhi::Texture copy = dev.CreateTexture(d);
+        testkit::Image before(d.width, d.height);
+        for (int y = 0; y < d.height; ++y)
+            for (int x = 0; x < d.width; ++x)
+            {
+                auto* pixel = before.At(x, y);
+                pixel[0] = (std::uint8_t)y;
+                pixel[1] = (std::uint8_t)x;
+                pixel[3] = 255;
+            }
+        const rhi::Texture copy = dev.CreateTexture(d, before.rgba.data());
         bool ok = copy && dev.BeginFrame(rhi::FrameDesc());
         if (ok)
         {
             dev.CopyTexture(copy, dstX, dstY, target, src);
             dev.EndFrame();
         }
-        std::vector<std::uint8_t> pixels;
-        ok = ok && dev.ReadPixels(copy, rhi::IRect{dstX, dstY, dstX + src.Width(), dstY + src.Height()}, pixels) &&
-             pixels.size() == (std::size_t)src.Width() * (std::size_t)src.Height() * 4;
+        testkit::Image after(d.width, d.height);
+        ok = ok && dev.ReadPixels(copy, {0, 0, d.width, d.height}, after.rgba) && after.rgba.size() == before.rgba.size();
         if (copy)
             dev.DestroyTexture(copy);
         if (!ok)
         {
-            detail = "copy check: CopyTexture to an offset could not be created, recorded or read back";
+            detail = "partial copy could not be created, recorded or read back";
             return Result::Fail;
         }
+        for (int y = 0; y < d.height; ++y)
+            for (int x = 0; x < d.width; ++x)
+            {
+                if (x >= dstX && x < dstX + src.Width() && y >= dstY && y < dstY + src.Height())
+                    continue;
+                if (std::memcmp(before.At(x, y), after.At(x, y), 4) != 0)
+                {
+                    detail = std::string(offset ? "offset" : "same-position") + " copy changed an outside pixel at " +
+                             std::to_string(x) + ", " + std::to_string(y);
+                    return Result::Fail;
+                }
+            }
         testkit::Image got(src.Width(), src.Height()), want(src.Width(), src.Height());
-        got.rgba = std::move(pixels);
         for (int y = 0; y < src.Height(); ++y)
+        {
+            std::memcpy(got.At(0, y), after.At(dstX, dstY + y), (std::size_t)src.Width() * 4);
             std::memcpy(want.At(0, y), image.At(src.x0, src.y0 + y), (std::size_t)src.Width() * 4);
+        }
         // the bits are copied; only resolves (in the copy and in ReadPixels) may round differently where a pixel's
         // samples differ
         testkit::Tolerance t;
@@ -218,7 +240,7 @@ namespace
             detail = buf;
             return Result::Fail;
         }
-        detail += ", offset copy matches";
+        detail += offset ? ", offset copy matches" : ", same-position copy matches";
         return Result::Pass;
     }
 
@@ -307,6 +329,42 @@ namespace
         return Result::Pass;
     }
 
+    // Reuse one renderer across equally sized targets. Only the first target can supply a full-resolution
+    // copy. On the second, clear glass must use the first pyramid level even if the old copy is allocated.
+    Result CheckGlassTargetSwitch(rhi::Device& dev, rhi::Texture target, const Scene& scene, std::string& detail)
+    {
+        rhi::TextureDesc d;
+        d.width = scene.width;
+        d.height = scene.height;
+        d.usage = rhi::TextureUsage_RenderTarget | rhi::TextureUsage_Sampled;
+        const rhi::Texture sampled = dev.CreateTexture(d);
+        render::Renderer renderer(dev);
+        const int x = d.width / 2, y = d.height / 2;
+        auto draw = [&](rhi::Texture dst, bool red) {
+            SceneFrame frame;
+            frame.data.displaySize = Vec2((float)d.width, (float)d.height);
+            Painter p(frame.NewList());
+            p.FillRect(Rect(Vec2(), frame.data.displaySize), Color::Hex(red ? 0xe6402b : 0x145bbf));
+            GlassMaterial glass;
+            glass.blur = glass.noise = 0;
+            p.Rect(Rect(36, 28, (float)d.width - 36, (float)d.height - 28), Style().Radius(28).Glass(glass));
+            std::vector<std::uint8_t> pixel;
+            return ClearTarget(dev, dst) && renderer.Render(frame.data, nullptr, dst) &&
+                   dev.ReadPixels(dst, {x, y, x + 1, y + 1}, pixel) && pixel.size() == 4 &&
+                   (red ? pixel[0] > pixel[2] : pixel[2] > pixel[0]);
+        };
+        const bool ok = sampled && draw(target, true) && draw(sampled, false) && draw(target, true);
+        if (sampled)
+            dev.DestroyTexture(sampled);
+        if (!ok)
+        {
+            detail = "glass target switch: expected a red, blue, red sequence through clear glass";
+            return Result::Fail;
+        }
+        detail += ", target switch matches";
+        return Result::Pass;
+    }
+
     Result RenderAndCheck(const Options& o, const rhi::BackendInfo& backend, const Scene& scene, rhi::HeadlessDevice& h, std::string& detail)
     {
         rhi::Device& dev = *h.device;
@@ -374,7 +432,9 @@ namespace
             r = CheckSame(backend, scene, image, detail);
         if (Compared(scene.name))
             Drawn()[std::string(backend.name) + "/" + scene.name] = image;
-        return r == Result::Pass && scene.checkCopy ? CheckCopy(scene, dev, h.target, image, detail) : r;
+        if (r == Result::Pass && scene.checkCopy)
+            r = CheckCopyAt(scene, dev, h.target, image, detail, false);
+        return r == Result::Pass && scene.checkCopy ? CheckCopyAt(scene, dev, h.target, image, detail, true) : r;
     }
 
     Result RunScene(const Options& o, const rhi::BackendInfo& backend, const Scene& scene, std::string& detail, std::string& adapter)
@@ -399,7 +459,11 @@ namespace
         adapter = h.adapter;
         Result r = RenderAndCheck(o, backend, scene, h, detail);
         if (r == Result::Pass && scene.checkGlassUpdate && h.device->GetCaps().readback)
+        {
             r = CheckGlassUpdate(*h.device, h.target, scene, detail);
+            if (r == Result::Pass && h.device->GetCaps().sampleRenderTarget)
+                r = CheckGlassTargetSwitch(*h.device, h.target, scene, detail);
+        }
         // counted after the readback: reading back is checked too
         if (const std::uint32_t messages = h.device->ValidationErrors())
         {

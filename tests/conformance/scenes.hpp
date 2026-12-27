@@ -45,8 +45,7 @@ namespace esia::conformance
         render::HdrOutput hdr;                 // RenderParams::hdr (with a target format to match)
         int callbacks = 0;                     // host callbacks the frame must run (SceneFrame::callbacks)
         bool needsDualSource = false;          // sub-pixel text: skipped where Caps::dualSourceBlend is false
-        // Drawing backends: after the image check, CopyTexture a region of the target to another position of a second
-        // texture (resolving a multisampled target) and compare it with the target's pixels.
+        // Partial copies at matching coordinates and at an offset, including resolves and untouched pixels.
         bool checkCopy = false;
         bool checkGlassUpdate = false;        // read back a glass card over an image updated in place
         const char* golden = nullptr;          // golden image name when shared with another scene (default: name)

@@ -95,7 +95,8 @@ namespace esia::rhi::opengl
             GLuint rbo = 0;          // multisampled color renderbuffer
             GLuint fbo = 0;          // framebuffer with the texture / renderbuffer as color 0
             bool wrapped = false;    // a host framebuffer: fbo and tex belong to the host
-            bool bottomUp = false;   // rows in GL's bottom-left order (rendered, or copied from a render target)
+            bool bottomUp = false;   // fixed at creation: render targets use GL's bottom-left row order
+            int RowStart(int y, int height) const { return bottomUp ? desc.height - (y + height) : y; }
         };
         struct Buf
         {

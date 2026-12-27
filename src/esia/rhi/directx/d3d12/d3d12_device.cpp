@@ -855,10 +855,7 @@ namespace esia::rhi::d3d12
                 return;
             if (s->desc.samples > 1)
             {
-                // ResolveSubresource has no region: resolve the whole target straight into a destination of the same
-                // size at the same place (the backdrop copy: texels outside the region get the same, newer source
-                // texels, which nothing reads), else through a temporary
-                if (d->desc.width == s->desc.width && d->desc.height == s->desc.height && dstX == r.x0 && dstY == r.y0)
+                if (d3d::CanResolveDirectly(d->desc, dstX, dstY, s->desc, r))
                 {
                     Transition(cl_, *s, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
                     Transition(cl_, *d, D3D12_RESOURCE_STATE_RESOLVE_DEST);

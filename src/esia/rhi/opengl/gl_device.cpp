@@ -645,7 +645,10 @@ namespace esia::rhi::opengl
         const std::size_t pitch = rowPitch > 0 ? (std::size_t)rowPitch : row;
         const auto* src = static_cast<const std::uint8_t*>(data);
         std::vector<std::uint8_t>& packed = uploadRows_;
-        if (t.bottomUp || IsBgra(t.desc.format) || pitch != row)
+        // The backdrop copy starts as a screenful of zeros. Tight, identical rows already have the
+        // right order either way, so avoid allocating a second full-size image for this upload.
+        const bool repack = IsBgra(t.desc.format) || pitch != row;
+        if (repack || (t.bottomUp && h > 1 && std::memcmp(src, src + row, row * (std::size_t)(h - 1)) != 0))
         {
             packed.resize(row * (std::size_t)h);
             for (int r = 0; r < h; ++r)
@@ -658,7 +661,7 @@ namespace esia::rhi::opengl
             }
             src = packed.data();
         }
-        const int glY = t.bottomUp ? t.desc.height - (y + h) : y;
+        const int glY = t.RowStart(y, h);
         BindUnit(kScratchUnit, t.tex);
         gl_.TexSubImage2D(GL_TEXTURE_2D, 0, x, glY, w, h, fi.format, fi.type, src);
     }
@@ -1228,9 +1231,12 @@ namespace esia::rhi::opengl
         SetSrgbWrite(IsSrgb(src.desc.format) && IsSrgb(dst.desc.format));
         BindFramebuffer(GL_READ_FRAMEBUFFER, src.fbo);
         BindFramebuffer(GL_DRAW_FRAMEBUFFER, dst.fbo);
-        const int sy0 = src.bottomUp ? src.desc.height - r.y1 : r.y0;
-        const int dy0 = dst.bottomUp ? dst.desc.height - (dstY + r.Height()) : dstY;
-        gl_.BlitFramebuffer(r.x0, sy0, r.x1, sy0 + r.Height(), dstX, dy0, dstX + r.Width(), dy0 + r.Height(), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        // Reverse only the copied rows. Changing the destination's row order would flip its untouched pixels.
+        int sy0 = src.RowStart(r.y0, r.Height()), sy1 = sy0 + r.Height();
+        if (src.bottomUp != dst.bottomUp)
+            std::swap(sy0, sy1);
+        const int dy0 = dst.RowStart(dstY, r.Height());
+        gl_.BlitFramebuffer(r.x0, sy0, r.x1, sy1, dstX, dy0, dstX + r.Width(), dy0 + r.Height(), GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
 
     void GlDevice::CopyTexture(Texture dst, int dstX, int dstY, Texture src, const IRect& r)
@@ -1243,11 +1249,10 @@ namespace esia::rhi::opengl
         EnsureFixedState();
         if (EnsureFbo(*d) == kUnknown || EnsureFbo(*s) == kUnknown)
             return;
-        d->bottomUp = s->bottomUp;   // the copy keeps the source's row order
         // the backdrop copy of an sRGB target (RawFormat): a draw that reads the stored bits, from a texture
         const bool raw = IsSrgb(s->desc.format) && !IsSrgb(d->desc.format);
-        // GLES resolves only into the same rectangle, and between identical formats
-        const bool sameRect = r.x0 == dstX && (s->bottomUp ? s->desc.height - r.y1 : r.y0) == (d->bottomUp ? d->desc.height - (dstY + r.Height()) : dstY);
+        // GLES resolves only between identical formats and rectangles, including their row direction.
+        const bool sameRect = r.x0 == dstX && s->bottomUp == d->bottomUp && s->RowStart(r.y0, r.Height()) == d->RowStart(dstY, r.Height());
         const bool resolveFirst = s->desc.samples > 1 && (!sameRect || Info(s->desc.format).internal != Info(d->desc.format).internal);
         const Tex* from = s;
         if ((raw && !s->tex) || resolveFirst)
@@ -1279,7 +1284,7 @@ namespace esia::rhi::opengl
                              "    gl_Position = vec4((gl_VertexID & 1) != 0 ? 3.0 : -1.0, (gl_VertexID & 2) != 0 ? 3.0 : -1.0, 0.0, 1.0);\n"
                              "}\n";
             const char* fs = "uniform highp sampler2D uSource;\n"
-                             "uniform vec4 uMap;      // xy: source minus destination pixel, zw: 1 / source size\n"
+                             "uniform vec4 uMap;      // xy: pixel offset, zw: signed inverse source size\n"
                              "uniform float uEncode;  // 1: the sampler decoded sRGB, encode it again\n"
                              "out vec4 oColor;\n"
                              "void main()\n"
@@ -1326,8 +1331,10 @@ namespace esia::rhi::opengl
         }
         if (!copyProgram_)
             return false;
-        const int sy0 = src.bottomUp ? src.desc.height - r.y1 : r.y0;
-        const int dy0 = dst.bottomUp ? dst.desc.height - (dstY + r.Height()) : dstY;
+        const int sy0 = src.RowStart(r.y0, r.Height()), dy0 = dst.RowStart(dstY, r.Height());
+        // For opposite row orders map a destination pixel center y to sy0 + height - (y - dy0).
+        const bool flip = src.bottomUp != dst.bottomUp;
+        const int offsetY = flip ? -(sy0 + r.Height() + dy0) : sy0 - dy0;
         BindFramebuffer(GL_DRAW_FRAMEBUFFER, dst.fbo);
         SetSrgbWrite(false);
         SetBlend(BlendMode::Opaque);
@@ -1335,7 +1342,7 @@ namespace esia::rhi::opengl
         SetScissorTest(true);
         gl_.Scissor(dstX, dy0, r.Width(), r.Height());
         UseProgram(copyProgram_);
-        gl_.Uniform4f(copyMap_, (float)(r.x0 - dstX), (float)(sy0 - dy0), 1.0f / (float)src.desc.width, 1.0f / (float)src.desc.height);
+        gl_.Uniform4f(copyMap_, (float)(r.x0 - dstX), (float)offsetY, 1.0f / (float)src.desc.width, (flip ? -1.0f : 1.0f) / (float)src.desc.height);
         gl_.Uniform1f(copyEncode_, srgbDecodeControl_ ? 0.0f : 1.0f);
         BindUnit(kScratchUnit, src.tex);
         BindSampler(kScratchUnit, samplers_[1]);
@@ -1379,7 +1386,7 @@ namespace esia::rhi::opengl
         SetSrgbWrite(false);
         BindFramebuffer(GL_READ_FRAMEBUFFER, from->fbo);
         const int w = r.Width(), h = r.Height();
-        const int glY = from->bottomUp ? from->desc.height - r.y1 : r.y0;
+        const int glY = from->RowStart(r.y0, h);
         const std::size_t n = (std::size_t)w * (std::size_t)h;
         out.resize(n * 4);
         // what GLES allows for each format class: RGBA / UNSIGNED_BYTE for 8-bit normalized, the packed type for

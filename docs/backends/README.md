@@ -391,14 +391,15 @@ generated SPIR-V, GLSL, ESSL and MSL have them as location 0 index 0 / 1 (`color
   Render targets get an FBO; a copy destination needs one too (blits write FBOs).
 * Passes = `glBindFramebuffer` + `glViewport`; `LoadOp::Clear` = `glClear` with the scissor test off;
   `DontCare` = nothing (or `glInvalidateFramebuffer`). Toggle `GL_FRAMEBUFFER_SRGB` per target format (desktop GL).
-* `CopyTexture` = `glBlitFramebuffer` with rectangles converted to bottom-left (`y = h - y1`), `GL_NEAREST`, the
-  scissor test off; it resolves multisampled renderbuffers. A blit is a raw copy only between formats of the same
+* `CopyTexture` uses `glBlitFramebuffer` with `GL_NEAREST` and the scissor test off. A texture keeps the row
+  order it was created with. When source and destination differ, only the copied rows are flipped. The renderer
+  creates its backdrop and HDR copies in render-target order. A blit is a raw copy only between formats of the same
   encoding: on GLES, and by the spec on desktop GL before 4.4, a blit linearizes an sRGB read buffer, so the
   backdrop copy of an sRGB target (sRGB -> its raw format) must be a draw - a full-screen triangle that reads the
   source without decoding (`EXT_texture_sRGB_decode` on the sampler) or re-encodes what it decoded (bit-exact for
   all 256 levels); see `esia-opengl`'s STATUS. GLES resolves a multisampled source only into the identical rectangle
-  and format: resolve into a temporary of the source's format and size first when the destination position or
-  format differs.
+  and format. Resolve into a temporary of the source's format and size first when the destination position,
+  row order or format differs.
 * Constants: a UBO per slot, orphaned by each update (`glBufferData`). Not `glBufferSubData` into a shared ring:
   NVIDIA's driver waits for the draws reading a buffer before `glBufferSubData` writes any of it, a GPU drain per
   draw. Two VAOs (UI layout, empty for id-only programs).
@@ -459,7 +460,8 @@ generated SPIR-V, GLSL, ESSL and MSL have them as location 0 index 0 / 1 (`color
 
 WGT's `src/backends/d3d11_backend.cpp` is the model: state backup / restore around `Render` (host state), dynamic
 buffers with `MAP_WRITE_DISCARD`, a structured buffer SRV for FX instances, typeless storage for the backdrop copy of
-sRGB targets, `ResolveSubresource` for MSAA (whole subresources: a resolve to an offset goes through a temporary),
+sRGB targets, `ResolveSubresource` for MSAA (only whole copies resolve directly, even a partial copy at the same
+coordinates uses a temporary to preserve pixels outside the rectangle),
 the target's SRV for the direct read (only for non-sRGB or typeless targets), `ID3D11DeviceContext1::ClearView` is
 not needed (the Clear program), timestamp queries with `D3D11_ASYNC_GETDATA_DONOTFLUSH` a few frames later. Runtime
 effects via `D3DCompile` on a worker thread.
@@ -578,8 +580,9 @@ ctest --preset linux-clang -R esia_conformance                                  
   writes the image and, on failure, `<scene>.diff.png` (differing pixels red over the dimmed golden).
 * A scene also fails when its device reports validation messages after the readback (`Device::ValidationErrors`),
   when its host callbacks did not all run (`callback_capture`), or, for scenes with `checkCopy` (`srgb_target`,
-  `msaa_target`, `glass_copy`, `srgb_msaa`), when half the target copied to another position of a second texture
-  (`CopyTexture` at an offset, resolving multisampled targets) differs from the target.
+  `msaa_target`, `glass_copy`, `srgb_msaa`), when a rectangle copied to the same position or an offset differs
+  from the source, or any destination pixel outside that rectangle changes. The `glass_reused` scene also
+  checks a round trip between a copyable target and a sample-only target where the device supports direct reads.
 * Scenes that draw the same pixels two ways are also compared with each other on the backend (`Scene::sameAs`: no
   channel more than 2 apart - closer than either comes to a golden from another rasterizer): `shapes_fx` with `shapes`
   and `dense_fx` with `dense` (plain shapes as FX instances, and as quads), `polylines_mesh` with `polylines` and

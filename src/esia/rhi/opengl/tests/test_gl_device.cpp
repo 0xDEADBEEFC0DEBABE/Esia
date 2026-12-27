@@ -324,18 +324,41 @@ ESIA_TEST(GlDevice, CopiesKeepTheBits)
                         p[3] = (std::uint8_t)(x ^ 0x5A);
                     }
                 const rhi::Texture src = dev.CreateTexture(TexDesc(256, 4, format, rhi::TextureUsage_RenderTarget | rhi::TextureUsage_CopySrc), px.data(), 0);
-                const rhi::Texture dst = dev.CreateTexture(TexDesc(260, 8, rhi::RawFormat(format), rhi::TextureUsage_Sampled | rhi::TextureUsage_CopyDst), nullptr, 0);
-                ESIA_CHECK(src && dst);
+                // An asymmetric background catches a change in row order anywhere outside the destination rectangle.
+                std::vector<std::uint8_t> expected(260 * 8 * 4);
+                for (std::size_t i = 0; i < expected.size(); ++i)
+                    expected[i] = (std::uint8_t)(i * 7 + i / (260 * 4));
+                const rhi::Texture dst = dev.CreateTexture(TexDesc(260, 8, rhi::RawFormat(format),
+                                                                  rhi::TextureUsage_Sampled | rhi::TextureUsage_CopyDst | rhi::TextureUsage_CopySrc),
+                                                           expected.data(), 0);
+                // The reverse direction, from uploaded rows into a render target.
+                const rhi::Texture back = dev.CreateTexture(TexDesc(260, 8, rhi::RawFormat(format), rhi::TextureUsage_RenderTarget | rhi::TextureUsage_CopyDst),
+                                                            expected.data(), 0);
+                ESIA_CHECK(src && dst && back);
                 ESIA_CHECK(Read(dev, src, {0, 0, 256, 4}) == px);   // stored values, top row first
                 ESIA_CHECK(dev.BeginFrame({}));
                 dev.CopyTexture(dst, 3, 2, src, {0, 1, 256, 4});
+                dev.CopyTexture(dst, 12, 6, src, {10, 0, 16, 2});
+                dev.CopyTexture(back, 3, 2, dst, {3, 2, 259, 8});
                 dev.EndFrame();
-                const std::vector<std::uint8_t> copied = Read(dev, dst, {3, 2, 259, 5});
-                ESIA_CHECK(copied == std::vector<std::uint8_t>(px.begin() + 256 * 4, px.end()));
+                for (int row = 0; row < 3; ++row)
+                    std::memcpy(&expected[((2 + row) * 260 + 3) * 4], &px[(1 + row) * 256 * 4], 256 * 4);
+                for (int row = 0; row < 2; ++row)
+                    std::memcpy(&expected[((6 + row) * 260 + 12) * 4], &px[(row * 256 + 10) * 4], 6 * 4);
+                ESIA_CHECK(Read(dev, dst, {0, 0, 260, 8}) == expected);
+                ESIA_CHECK(Read(dev, back, {0, 0, 260, 8}) == expected);
 
-                // multisampled: resolved (a cleared color, so every sample agrees)
+                // Multisampled: leave a stripe of transparent pixels to make a reversed resolve visible.
                 const rhi::Texture ms = dev.CreateTexture(TexDesc(16, 16, format, rhi::TextureUsage_RenderTarget | rhi::TextureUsage_CopySrc, 4), nullptr, 0);
                 ESIA_CHECK((bool)ms);
+                rhi::PipelineDesc pd;
+                pd.program = rhi::ShaderProgram::Clear;
+                pd.layout = rhi::VertexLayout::None;
+                pd.blend = rhi::BlendMode::Opaque;
+                pd.targetFormat = format;
+                pd.samples = 4;
+                const rhi::Pipeline clear = dev.CreatePipeline(pd);
+                ESIA_CHECK((bool)clear);
                 ESIA_CHECK(dev.BeginFrame({}));
                 rhi::PassDesc pass;
                 pass.target = ms;
@@ -345,11 +368,19 @@ ESIA_TEST(GlDevice, CopiesKeepTheBits)
                 pass.clearColor[2] = 0.75f;
                 pass.clearColor[3] = 1.0f;
                 dev.BeginPass(pass);
+                dev.SetPipeline(clear);
+                FrameConstants(dev);
+                dev.SetScissor({4, 10, 12, 12});
+                dev.Draw(3, 0);
                 dev.EndPass();
-                dev.CopyTexture(dst, 0, 0, ms, {4, 4, 12, 12});
+                // Same lower-left coordinates in GL, but opposite row directions. GLES needs an intermediate resolve.
+                dev.CopyTexture(dst, 4, 0, ms, {4, 8, 12, 16});
                 dev.EndFrame();
-                const std::vector<std::uint8_t> stored = Read(dev, ms, {4, 4, 12, 12});
-                ESIA_CHECK(Read(dev, dst, {0, 0, 8, 8}) == stored);
+                const std::vector<std::uint8_t> stored = Read(dev, ms, {4, 8, 12, 16});
+                ESIA_CHECK(stored[2 * 8 * 4 + 3] == 0 && stored[7 * 8 * 4 + 3] == 255);
+                for (int row = 0; row < 8; ++row)
+                    std::memcpy(&expected[(row * 260 + 4) * 4], &stored[row * 8 * 4], 8 * 4);
+                ESIA_CHECK(Read(dev, dst, {0, 0, 260, 8}) == expected);
                 // an sRGB clear color is linear and encoded (0.5 -> 188), as on every API
                 const bool srgb = rhi::IsSrgb(format);
                 ESIA_CHECK(std::abs((int)stored[0] - (srgb ? 137 : 64)) <= 1 && std::abs((int)stored[1] - (srgb ? 188 : 128)) <= 1 &&
