@@ -43,6 +43,7 @@ namespace esia::rhi::opengl
     constexpr GLenum GL_CULL_FACE = 0x0B44, GL_DEPTH_TEST = 0x0B71, GL_STENCIL_TEST = 0x0B90, GL_DITHER = 0x0BD0, GL_BLEND = 0x0BE2,
                      GL_SCISSOR_TEST = 0x0C11, GL_MULTISAMPLE = 0x809D, GL_SAMPLE_ALPHA_TO_COVERAGE = 0x809E, GL_RASTERIZER_DISCARD = 0x8C89,
                      GL_FRAMEBUFFER_SRGB = 0x8DB9, GL_PRIMITIVE_RESTART = 0x8F9D, GL_PRIMITIVE_RESTART_FIXED_INDEX = 0x8D69;
+    constexpr GLenum GL_SAMPLE_COVERAGE = 0x80A0, GL_SAMPLE_MASK = 0x8E51;
     constexpr GLenum GL_VIEWPORT = 0x0BA2, GL_SCISSOR_BOX = 0x0C10, GL_COLOR_CLEAR_VALUE = 0x0C22, GL_COLOR_WRITEMASK = 0x0C23,
                      GL_POLYGON_MODE = 0x0B40, GL_FRONT_AND_BACK = 0x0408, GL_FILL = 0x1B02;
     constexpr GLenum GL_TEXTURE_2D = 0x0DE1, GL_TEXTURE0 = 0x84C0, GL_ACTIVE_TEXTURE = 0x84E0, GL_TEXTURE_BINDING_2D = 0x8069,
@@ -171,6 +172,12 @@ namespace esia::rhi::opengl
     // May be null. GL 4.3 / ES 3.0, GL 3.3 / EXT_disjoint_timer_query, KHR_debug, desktop GL only (PolygonMode,
     // DrawElementsBaseVertex: GLES has it from 3.2).
 #define ESIA_GL_OPTIONAL(X)                                                                                                     \
+    X(GLboolean, IsEnabledi, (GLenum cap, GLuint index))                                                                       \
+    X(void, Enablei, (GLenum cap, GLuint index))                                                                               \
+    X(void, Disablei, (GLenum cap, GLuint index))                                                                              \
+    X(void, ColorMaski, (GLuint index, GLboolean r, GLboolean g, GLboolean b, GLboolean a))                                  \
+    X(void, BlendFuncSeparatei, (GLuint index, GLenum srcRgb, GLenum dstRgb, GLenum srcAlpha, GLenum dstAlpha))              \
+    X(void, BlendEquationSeparatei, (GLuint index, GLenum rgb, GLenum alpha))                                                \
     X(void, InvalidateFramebuffer, (GLenum target, GLsizei count, const GLenum* attachments))                                   \
     X(void, QueryCounter, (GLuint id, GLenum target))                                                                           \
     X(void, GetQueryObjectui64v, (GLuint id, GLenum pname, GLuint64 * value))                                                   \
@@ -191,6 +198,8 @@ namespace esia::rhi::opengl
         // Resolves ESIA_GL_CORE with `getProc` (the platform default when null). False, with the first missing
         // function in `missing`, when the context lacks one.
         bool Load(void* (*getProc)(const char* name), const char*& missing);
+        // Null suffix for shared state only, "" for core, otherwise the extension's suffix.
+        bool LoadDrawBufferState(const char* indexedSuffix, const char* blendSuffix);
         // One optional entry point by its full name ("glQueryCounterEXT"); stays null when unknown.
         template <class F>
         void LoadOptional(F& f, const char* name)

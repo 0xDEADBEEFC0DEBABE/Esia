@@ -90,6 +90,19 @@ namespace esia::rhi::opengl
         auto has = [&](const char* name) { return extra && ext.count(name) != 0; };
         const bool khrDebug = (desc_.es ? v >= 32 : v >= 43) || ext.count("GL_KHR_debug");
 
+        // GL 3.3 already has per-buffer enables and color masks. Independent factors and equations
+        // arrived later. GLES has both together, either via an extension or in ES 3.2.
+        const char* esIndexed = extra && v >= 32 ? "" : has("GL_EXT_draw_buffers_indexed") ? "EXT" :
+                                has("GL_OES_draw_buffers_indexed") ? "OES" : nullptr;
+        const char* glBlend = extra && v >= 40 ? "" : has("GL_ARB_draw_buffers_blend") ? "ARB" : nullptr;
+        if (!gl_.LoadDrawBufferState(desc_.es ? esIndexed : "", desc_.es ? esIndexed : glBlend))
+        {
+            error = "OpenGL indexed draw buffer state functions unavailable";
+            return false;
+        }
+        hasSampleMask_ = !desc_.es || (extra && v >= 31);
+        hasFixedRestart_ = desc_.es || (extra && v >= 43) || has("GL_ARB_ES3_compatibility");
+
         // optional entry points, by the name the version or extension defines
         if (desc_.es)
         {
@@ -362,13 +375,18 @@ namespace esia::rhi::opengl
         g.GetIntegerv(GL_BLEND_DST_ALPHA, &s.blendDstAlpha);
         g.GetIntegerv(GL_BLEND_EQUATION_RGB, &s.blendEqRgb);
         g.GetIntegerv(GL_BLEND_EQUATION_ALPHA, &s.blendEqAlpha);
-        s.blend = g.IsEnabled(GL_BLEND);
+        // Unindexed color mask, blend factor and equation getters return draw buffer zero.
+        s.blend = g.IsEnabledi ? g.IsEnabledi(GL_BLEND, 0) : g.IsEnabled(GL_BLEND);
         s.scissorTest = g.IsEnabled(GL_SCISSOR_TEST);
         s.depthTest = g.IsEnabled(GL_DEPTH_TEST);
         s.stencilTest = g.IsEnabled(GL_STENCIL_TEST);
         s.cullFace = g.IsEnabled(GL_CULL_FACE);
         s.rasterizerDiscard = g.IsEnabled(GL_RASTERIZER_DISCARD);
         s.alphaToCoverage = g.IsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        s.sampleCoverage = g.IsEnabled(GL_SAMPLE_COVERAGE);
+        s.sampleMask = hasSampleMask_ && g.IsEnabled(GL_SAMPLE_MASK);
+        s.primitiveRestart = !desc_.es && g.IsEnabled(GL_PRIMITIVE_RESTART);
+        s.fixedRestart = hasFixedRestart_ && g.IsEnabled(GL_PRIMITIVE_RESTART_FIXED_INDEX);
         s.multisample = !desc_.es && g.IsEnabled(GL_MULTISAMPLE);
         s.srgb = !desc_.es && g.IsEnabled(GL_FRAMEBUFFER_SRGB);
         const GLenum pack[4] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
@@ -419,16 +437,23 @@ namespace esia::rhi::opengl
             enable(GL_FRAMEBUFFER_SRGB, s.srgb);
         }
         g.ClearColor(s.clearColor[0], s.clearColor[1], s.clearColor[2], s.clearColor[3]);
-        g.ColorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
-        g.BlendFuncSeparate((GLenum)s.blendSrcRgb, (GLenum)s.blendDstRgb, (GLenum)s.blendSrcAlpha, (GLenum)s.blendDstAlpha);
-        g.BlendEquationSeparate((GLenum)s.blendEqRgb, (GLenum)s.blendEqAlpha);
-        enable(GL_BLEND, s.blend);
+        ColorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
+        BlendFactors((GLenum)s.blendSrcRgb, (GLenum)s.blendDstRgb, (GLenum)s.blendSrcAlpha, (GLenum)s.blendDstAlpha);
+        BlendEquation((GLenum)s.blendEqRgb, (GLenum)s.blendEqAlpha);
+        BlendEnabled(s.blend);
         enable(GL_SCISSOR_TEST, s.scissorTest);
         enable(GL_DEPTH_TEST, s.depthTest);
         enable(GL_STENCIL_TEST, s.stencilTest);
         enable(GL_CULL_FACE, s.cullFace);
         enable(GL_RASTERIZER_DISCARD, s.rasterizerDiscard);
         enable(GL_SAMPLE_ALPHA_TO_COVERAGE, s.alphaToCoverage);
+        enable(GL_SAMPLE_COVERAGE, s.sampleCoverage);
+        if (hasSampleMask_)
+            enable(GL_SAMPLE_MASK, s.sampleMask);
+        if (!desc_.es)
+            enable(GL_PRIMITIVE_RESTART, s.primitiveRestart);
+        if (hasFixedRestart_)
+            enable(GL_PRIMITIVE_RESTART_FIXED_INDEX, s.fixedRestart);
         const GLenum pack[4] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
         const GLenum unpack[4] = {GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SKIP_PIXELS};
         for (int i = 0; i < 4; ++i)
@@ -456,13 +481,19 @@ namespace esia::rhi::opengl
         g.Disable(GL_CULL_FACE);
         g.Disable(GL_RASTERIZER_DISCARD);
         g.Disable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        g.Disable(GL_SAMPLE_COVERAGE);
+        if (hasSampleMask_)
+            g.Disable(GL_SAMPLE_MASK);
+        if (hasFixedRestart_)
+            g.Disable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
         if (!desc_.es)
         {
+            g.Disable(GL_PRIMITIVE_RESTART);
             g.Enable(GL_MULTISAMPLE);
             g.PolygonMode(GL_FRONT_AND_BACK, GL_FILL);
         }
-        g.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        g.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        BlendEquation(GL_FUNC_ADD, GL_FUNC_ADD);
         g.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         g.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
         for (GLenum p : {GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SKIP_PIXELS})
@@ -542,6 +573,40 @@ namespace esia::rhi::opengl
         }
     }
 
+    // Esia writes only draw buffer zero. Global setters would also overwrite the host's other
+    // buffers, even when the framebuffer currently bound has just one color attachment.
+    void GlDevice::BlendEnabled(bool enabled)
+    {
+        if (gl_.Enablei)
+            (enabled ? gl_.Enablei : gl_.Disablei)(GL_BLEND, 0);
+        else
+            (enabled ? gl_.Enable : gl_.Disable)(GL_BLEND);
+    }
+
+    void GlDevice::BlendFactors(GLenum srcRgb, GLenum dstRgb, GLenum srcAlpha, GLenum dstAlpha)
+    {
+        if (gl_.BlendFuncSeparatei)
+            gl_.BlendFuncSeparatei(0, srcRgb, dstRgb, srcAlpha, dstAlpha);
+        else
+            gl_.BlendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha);
+    }
+
+    void GlDevice::BlendEquation(GLenum rgb, GLenum alpha)
+    {
+        if (gl_.BlendEquationSeparatei)
+            gl_.BlendEquationSeparatei(0, rgb, alpha);
+        else
+            gl_.BlendEquationSeparate(rgb, alpha);
+    }
+
+    void GlDevice::ColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
+    {
+        if (gl_.ColorMaski)
+            gl_.ColorMaski(0, r, g, b, a);
+        else
+            gl_.ColorMask(r, g, b, a);
+    }
+
     void GlDevice::SetBlend(BlendMode mode)
     {
         if (blend_ == (int)mode)
@@ -549,13 +614,13 @@ namespace esia::rhi::opengl
         blend_ = (int)mode;
         switch (mode)
         {
-        case BlendMode::Opaque: gl_.Disable(GL_BLEND); return;
-        case BlendMode::Straight: gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
-        case BlendMode::Premultiplied: gl_.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
+        case BlendMode::Opaque: BlendEnabled(false); return;
+        case BlendMode::Straight: BlendFactors(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
+        case BlendMode::Premultiplied: BlendFactors(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
         // rgb: src0 * src1 + dst * (1 - src1); alpha: src0.a (= 1) * src1.a + dst * (1 - src1.a)
-        case BlendMode::DualSourceLcd: gl_.BlendFuncSeparate(GL_SRC1_COLOR, GL_ONE_MINUS_SRC1_COLOR, GL_SRC1_ALPHA, GL_ONE_MINUS_SRC1_ALPHA); break;
+        case BlendMode::DualSourceLcd: BlendFactors(GL_SRC1_COLOR, GL_ONE_MINUS_SRC1_COLOR, GL_SRC1_ALPHA, GL_ONE_MINUS_SRC1_ALPHA); break;
         }
-        gl_.Enable(GL_BLEND);
+        BlendEnabled(true);
     }
 
     void GlDevice::UseProgram(GLuint program)

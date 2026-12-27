@@ -130,6 +130,7 @@ namespace esia::rhi::opengl
             GLboolean colorMask[4];
             GLint blendSrcRgb, blendDstRgb, blendSrcAlpha, blendDstAlpha, blendEqRgb, blendEqAlpha;
             bool blend, scissorTest, depthTest, stencilTest, cullFace, rasterizerDiscard, alphaToCoverage, multisample, srgb;
+            bool sampleCoverage, sampleMask, primitiveRestart, fixedRestart;
             GLint pack[4], unpack[4];   // alignment, row length, skip rows, skip pixels
         };
 
@@ -178,6 +179,10 @@ namespace esia::rhi::opengl
         void SetScissorTest(bool on);
         void SetSrgbWrite(bool on);
         void SetBlend(BlendMode mode);
+        void BlendEnabled(bool enabled);
+        void BlendFactors(GLenum srcRgb, GLenum dstRgb, GLenum srcAlpha, GLenum dstAlpha);
+        void BlendEquation(GLenum rgb, GLenum alpha);
+        void ColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a);
         void UseProgram(GLuint program);
         void BindVertexArray(GLuint vao);
         void PrepareDraw();
@@ -212,6 +217,7 @@ namespace esia::rhi::opengl
         bool srgbDecodeControl_ = false;   // EXT_texture_sRGB_decode: sRGB textures can be sampled raw
         bool debugOutput_ = false;         // our KHR_debug callback is installed
         bool disjointQuery_ = false;       // GL_GPU_DISJOINT_EXT can be read (GLES timer queries)
+        bool hasSampleMask_ = false, hasFixedRestart_ = false;
         int maxSamples_ = 1;
         std::uint32_t errors_ = 0;
         std::uint32_t callbackErrors_ = 0;   // errors the KHR_debug callback reported since the last CheckErrors

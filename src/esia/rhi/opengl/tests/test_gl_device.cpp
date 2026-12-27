@@ -504,6 +504,146 @@ ESIA_TEST(GlDevice, HostStateIsRestored)
     }
 }
 
+// A host that restarts indexed primitives at vertex zero or covers no samples must still see the UI.
+ESIA_TEST(GlDevice, HostRestartAndSampleCoverage)
+{
+    for (bool coreOnly : {false, true})
+        for (bool es : kApis)
+            for (int samples : {1, 4})
+            {
+                rhi::HeadlessDevice h = Headless(es, 32, 32, rhi::Format::RGBA8_UNORM, samples, coreOnly, false);
+                if (!h.device)
+                    continue;
+                GlApi gl = LoadGl();
+                void (ESIA_GLAPI *sampleCoverage)(GLfloat, GLboolean) = nullptr;
+                gl.LoadOptional(sampleCoverage, "glSampleCoverage");
+                ESIA_CHECK(sampleCoverage);
+                if (!sampleCoverage)
+                    continue;
+                GLint major = 0, minor = 0;
+                gl.GetIntegerv(GL_MAJOR_VERSION, &major);
+                gl.GetIntegerv(GL_MINOR_VERSION, &minor);
+                const int version = major * 10 + minor;
+                const bool mask = !es || (!coreOnly && version >= 31);
+                const bool fixed = es || (!coreOnly && (version >= 43 || HasExtension(gl, "GL_ARB_ES3_compatibility")));
+                if (fixed)
+                    gl.Enable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+                if (mask)
+                    gl.Enable(GL_SAMPLE_MASK);
+                sampleCoverage(0.0f, GL_FALSE);
+                gl.Enable(GL_SAMPLE_COVERAGE);
+                if (!es)
+                    gl.Enable(GL_PRIMITIVE_RESTART);
+
+                auto& dev = *h.device;
+                ESIA_CHECK(dev.BeginFrame({}));
+                ESIA_CHECK(!gl.IsEnabled(GL_SAMPLE_COVERAGE));
+                ESIA_CHECK(!mask || !gl.IsEnabled(GL_SAMPLE_MASK));
+                ESIA_CHECK(!fixed || !gl.IsEnabled(GL_PRIMITIVE_RESTART_FIXED_INDEX));
+                ESIA_CHECK(es || !gl.IsEnabled(GL_PRIMITIVE_RESTART));
+                rhi::PassDesc clear;
+                clear.target = h.target;
+                clear.load = rhi::LoadOp::Clear;
+                dev.BeginPass(clear);
+                dev.EndPass();
+                dev.EndFrame();
+                ESIA_CHECK(!fixed || gl.IsEnabled(GL_PRIMITIVE_RESTART_FIXED_INDEX));
+                if (fixed)
+                    gl.Disable(GL_PRIMITIVE_RESTART_FIXED_INDEX);   // programmable restart takes effect on desktop
+
+                DrawList dl;
+                dl.Reset(Rect(0, 0, 32, 32));
+                dl.AddRectFilled(Rect(8, 8, 24, 24), 0xFF0000FFu);
+                DrawData data;
+                data.displaySize = Vec2(32, 32);
+                data.lists.push_back(&dl);
+                render::Renderer renderer(dev);
+                ESIA_CHECK(renderer.Render(data, nullptr, h.target));
+                const auto px = Read(dev, h.target, {0, 0, 32, 32});
+                int red = 0;
+                for (std::size_t i = 0; i < px.size(); i += 4)
+                    red += px[i] == 255;
+                ESIA_CHECK(red == 16 * 16);
+                ESIA_CHECK(gl.IsEnabled(GL_SAMPLE_COVERAGE));
+                ESIA_CHECK(!mask || gl.IsEnabled(GL_SAMPLE_MASK));
+                ESIA_CHECK(es || gl.IsEnabled(GL_PRIMITIVE_RESTART));
+                ESIA_CHECK(gl.GetError() == GL_NO_ERROR && ErrorCount(dev) == 0);
+            }
+}
+
+// Give the first two draw buffers different state. A global restore would overwrite buffer one.
+ESIA_TEST(GlDevice, IndependentHostDrawBuffers)
+{
+    const auto& scene = *conformance::FindScene("glass");
+    for (bool coreOnly : {false, true})
+        for (bool es : kApis)
+        {
+            rhi::HeadlessDevice h = Headless(es, scene.width, scene.height, rhi::Format::RGBA8_UNORM, 1, coreOnly);
+            if (!h.device)
+                continue;
+            GlApi gl = LoadGl();
+            GLint major = 0, minor = 0;
+            gl.GetIntegerv(GL_MAJOR_VERSION, &major);
+            gl.GetIntegerv(GL_MINOR_VERSION, &minor);
+            const int version = major * 10 + minor;
+            const char* indexed = !es ? "" : coreOnly ? nullptr : version >= 32 ? "" :
+                                  HasExtension(gl, "GL_EXT_draw_buffers_indexed") ? "EXT" :
+                                  HasExtension(gl, "GL_OES_draw_buffers_indexed") ? "OES" : nullptr;
+            if (!indexed)
+                continue;   // ES 3.0 core only has shared state (HostStateIsRestored)
+            const char* blend = es ? indexed : coreOnly ? nullptr : version >= 40 ? "" :
+                                HasExtension(gl, "GL_ARB_draw_buffers_blend") ? "ARB" : nullptr;
+            const bool loaded = gl.LoadDrawBufferState(indexed, blend);
+            ESIA_CHECK(loaded);
+            if (!loaded)
+                continue;
+            constexpr GLenum subtract = 0x800A, reverse = 0x800B;
+            gl.Disablei(GL_BLEND, 0);
+            gl.Enablei(GL_BLEND, 1);
+            gl.ColorMaski(0, GL_FALSE, GL_TRUE, GL_TRUE, GL_FALSE);
+            gl.ColorMaski(1, GL_TRUE, GL_FALSE, GL_FALSE, GL_TRUE);
+            if (blend)
+            {
+                gl.BlendFuncSeparatei(0, GL_ONE, GL_ZERO, GL_ZERO, GL_ONE);
+                gl.BlendFuncSeparatei(1, GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
+                gl.BlendEquationSeparatei(0, reverse, subtract);
+                gl.BlendEquationSeparatei(1, subtract, reverse);
+            }
+            auto check = [&] {
+                for (GLuint i = 0; i < 2; ++i)
+                {
+                    GLint m[4] = {};
+                    gl.GetIntegeri_v(GL_COLOR_WRITEMASK, i, m);
+                    ESIA_CHECK(m[0] == (int)i && m[1] == 1 - (int)i && m[2] == 1 - (int)i && m[3] == (int)i);
+                    ESIA_CHECK(gl.IsEnabledi(GL_BLEND, i) == i);
+                    if (blend)
+                    {
+                        auto state = [&](GLenum key) {
+                            GLint v = 0;
+                            gl.GetIntegeri_v(key, i, &v);
+                            return (GLenum)v;
+                        };
+                        ESIA_CHECK(state(GL_BLEND_SRC_RGB) == 1 - i && state(GL_BLEND_DST_RGB) == i);
+                        ESIA_CHECK(state(GL_BLEND_SRC_ALPHA) == i && state(GL_BLEND_DST_ALPHA) == 1 - i);
+                        ESIA_CHECK(state(GL_BLEND_EQUATION_RGB) == (i ? subtract : reverse));
+                        ESIA_CHECK(state(GL_BLEND_EQUATION_ALPHA) == (i ? reverse : subtract));
+                    }
+                }
+                ESIA_CHECK(gl.GetError() == GL_NO_ERROR && ErrorCount(*h.device) == 0);
+            };
+            check();
+            ESIA_CHECK(h.device->BeginFrame({}));
+            h.device->EndFrame();
+            check();
+            const rhi::Texture t = h.device->CreateTexture(TexDesc(4, 4, rhi::Format::RGBA8_UNORM, rhi::TextureUsage_Sampled));
+            ESIA_CHECK(t);
+            h.device->DestroyTexture(t);
+            check();
+            RenderScene(*h.device, h.target, scene);
+            check();
+        }
+}
+
 // Host framebuffers: with their color texture (sampled directly by frosted glass) and without (copied), wrapping
 // again returns the same handle, and the result is the headless target's.
 ESIA_TEST(GlDevice, WrappedFramebuffers)
