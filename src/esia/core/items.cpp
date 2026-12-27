@@ -45,36 +45,6 @@ namespace esia
     Id Context::GetId(std::int64_t value) const { return HashInt(value, IdSeed()); }
 
     // ------------------------------------------------------------------ items
-    void Context::ScrollOffsets(const Window& w, const std::vector<Window::ChildRecord>& records, int index, Vec2& total, Vec2& own) const
-    {
-        // the scroll offsets that move content in child record `index`: its scroll areas out to the window, stopping at
-        // a floating region (it floats over its parents' content, their scroll does not move it)
-        total = Vec2(0, 0);
-        bool haveOwn = false;
-        for (int i = index; i >= 0 && (std::size_t)i < records.size(); i = records[(std::size_t)i].parent)
-        {
-            const Window::ChildRecord& c = records[(std::size_t)i];
-            if (c.flags & (ChildFlags_ScrollX | ChildFlags_ScrollY))
-            {
-                const auto it = w.childStates_.find(c.id);
-                const Vec2 v = it != w.childStates_.end() ? it->second.scroll.scroll : Vec2(0, 0);
-                total += v;
-                if (!haveOwn)
-                    own = v;
-                haveOwn = true;
-            }
-            if (c.flags & ChildFlags_Floating)
-            {
-                if (!haveOwn)
-                    own = Vec2(0, 0);
-                return;
-            }
-        }
-        total += w.scroll_.scroll;
-        if (!haveOwn)
-            own = w.scroll_.scroll;
-    }
-
     void Context::RecordHit(Window& w, Id id, const Rect& bb, std::uint32_t itemFlags, bool fixed)
     {
         // what the next frame's hit test sees: the item inside the clip, on its layer (floating children above
@@ -90,10 +60,12 @@ namespace esia
         h.layer = w.floating_ * 2 + ((itemFlags & ItemFlags_Background) ? 0 : 1);
         h.child = w.childStack_.empty() ? -1 : w.childStack_.back();
         h.fixed = fixed;
+        h.inheritClip = false;
         h.item = itemSerial_;
         if (h.child >= 0)
         {
             const Window::ChildRecord& c = w.children_[(std::size_t)h.child];   // its region's offsets (BeginChild)
+            h.inheritClip = clip == c.ContentClip();
             h.total = c.total;
             h.own = c.own;
         }
@@ -115,6 +87,8 @@ namespace esia
         Window* w = CurrentWindow();
         ESIA_ASSERT(w);
         ++itemSerial_;
+        if (lastItem_.id != 0)
+            priorItems_.push_back(lastItem_);
         lastItem_.id = id;
         lastItem_.rect = bb;
         lastItem_.flags = itemFlags;
@@ -138,14 +112,19 @@ namespace esia
                     activeAlive_ = true;
             }
             if (id == focusId_)
-                focusAlive_ = true;
+            {
+                if (disabled)
+                    SetKeyboardFocusId(0);
+                else
+                    focusAlive_ = true;
+            }
             if ((itemFlags & ItemFlags_Focusable) && !disabled)
                 focusOrder_.push_back(id);
             // a disabled item claims the hover even when its widget asks nothing more
             if (disabled)
                 RecordHit(*w, id, bb, itemFlags);
         }
-        lastItem_.visible = bb.Overlaps(w->drawList_.ClipRect());
+        lastItem_.visible = !bb.Intersect(w->drawList_.ClipRect()).Empty();
         return lastItem_.visible;
     }
 
@@ -196,6 +175,8 @@ namespace esia
             // claims the hover (ItemHoverable records it), never hovers or activates
             if (id != 0 && activeId_ == id)
                 ClearActiveId();
+            if (id != 0 && focusId_ == id)
+                SetKeyboardFocusId(0);
             ItemHoverable(id, bb, itemFlags);
             return r;
         }
@@ -304,18 +285,20 @@ namespace esia
         return r;
     }
 
-    ItemStatus Context::LastItemStatus() const
+    ItemStatus Context::StatusOf(const LastItem& item) const
     {
         ItemStatus s;
-        s.hovered = lastItem_.hovered;
-        s.active = lastItem_.id != 0 && activeId_ == lastItem_.id;
-        s.focused = lastItem_.id != 0 && focusId_ == lastItem_.id;
-        s.disabled = (lastItem_.flags & ItemFlags_Disabled) != 0;
-        s.pressed = lastItem_.pressed;
-        s.visible = lastItem_.visible;
-        s.rect = lastItem_.rect;
+        s.hovered = item.hovered;
+        s.active = item.id != 0 && activeId_ == item.id;
+        s.focused = item.id != 0 && focusId_ == item.id;
+        s.disabled = (item.flags & ItemFlags_Disabled) != 0;
+        s.pressed = item.pressed;
+        s.visible = item.visible;
+        s.rect = item.rect;
         return s;
     }
+
+    ItemStatus Context::LastItemStatus() const { return StatusOf(lastItem_); }
 
     ItemStatus Context::ItemStatusOf(Id id) const
     {
@@ -324,6 +307,10 @@ namespace esia
         ItemStatus s;
         if (id == 0)
             return s;
+        // ItemAdd includes passive and clipped items. Hit records only describe interactive areas.
+        for (auto it = priorItems_.rbegin(); it != priorItems_.rend(); ++it)
+            if (it->id == id)
+                return StatusOf(*it);
         s.hovered = hoveredId_ == id;
         s.active = activeId_ == id;
         s.focused = focusId_ == id;
@@ -334,7 +321,7 @@ namespace esia
                 const auto it = std::find_if(list->rbegin(), list->rend(), [id](const Window::HitRecord& h) { return h.id == id; });
                 if (it != list->rend())
                 {
-                    s.rect = it->rect.Intersect(it->clip);
+                    s.rect = it->rect;
                     s.disabled = (it->flags & ItemFlags_Disabled) != 0;
                     s.visible = list == &w->hits_;
                     break;

@@ -102,7 +102,7 @@ namespace esia
     void Context::AdvanceCursor(Window::Frame& f, const Rect& r, float baseline)
     {
         if (baseline >= 0.0f && f.firstBaseline < 0.0f)
-            f.firstBaseline = r.min.y + baseline;
+            f.firstBaseline = (r.min.y - f.contentOrigin.y) + baseline;
         f.anyItem = true;
         ++f.items;
         if (!f.layout)
@@ -254,7 +254,7 @@ namespace esia
             return Rect();
         for (auto it = w->frames_.rbegin(); it != w->frames_.rend(); ++it)
             if (it->childIndex >= 0)
-                return w->children_[(std::size_t)it->childIndex].clip;   // its rect inside its parent's clip
+                return w->children_[(std::size_t)it->childIndex].Visible();
         return w->GetRect();
     }
 
@@ -304,11 +304,12 @@ namespace esia
         f.origin = parent.cursor;
         f.padding = options.padding;
         const Vec2 avail = Max(parent.region.max - f.origin, Vec2(0, 0));
+        f.fixedWidth = options.size.x > 0.0f || options.fillWidth;
         f.fixedSize = Vec2(options.size.x > 0.0f ? options.size.x : (options.fillWidth ? std::max(0.0f, avail.x + std::min(options.size.x, 0.0f)) : 0.0f),
                            options.size.y > 0.0f ? options.size.y : 0.0f);
         f.contentOrigin = f.origin + f.padding;
         // a fitted container offers its children what its parent offers it
-        const Vec2 outerMax(f.fixedSize.x > 0.0f ? f.origin.x + f.fixedSize.x : parent.region.max.x,
+        const Vec2 outerMax(f.fixedWidth ? f.origin.x + f.fixedSize.x : parent.region.max.x,
                             f.fixedSize.y > 0.0f ? f.origin.y + f.fixedSize.y : parent.region.max.y);
         f.region = Rect(f.contentOrigin, Max(outerMax - f.padding, f.contentOrigin));
         f.cursor = f.contentOrigin;
@@ -339,9 +340,9 @@ namespace esia
         else
         {
             content = Max(f.cursorMax - f.contentOrigin, Vec2(0, 0));
-            baseline = f.firstBaseline >= 0.0f ? f.firstBaseline - f.contentOrigin.y : -1.0f;
+            baseline = f.firstBaseline;
         }
-        const Vec2 size(f.fixedSize.x > 0.0f ? f.fixedSize.x : content.x + f.padding.x * 2.0f,
+        const Vec2 size(f.fixedWidth ? f.fixedSize.x : content.x + f.padding.x * 2.0f,
                         f.fixedSize.y > 0.0f ? f.fixedSize.y : content.y + f.padding.y * 2.0f);
         const Rect rect = Rect::FromSize(f.origin, size);
         // one item of the parent (the parent's cursor is still at the container's origin)
@@ -354,6 +355,16 @@ namespace esia
     void Context::EndGroup() { EndContainer(); }
 
     // ------------------------------------------------------------------ child regions
+    void Window::ChildRecord::SetOffsets(const ChildRecord* enclosing, Vec2 windowScroll, Vec2 scroll)
+    {
+        // A floating area is anchored to the window even when its enclosing content moves.
+        const bool floating = (flags & ChildFlags_Floating) != 0;
+        outer = floating ? Vec2{} : enclosing ? enclosing->total : windowScroll;
+        const bool scrolls = (flags & (ChildFlags_ScrollX | ChildFlags_ScrollY)) != 0;
+        total = scrolls ? outer + scroll : outer;
+        own = scrolls ? scroll : floating ? Vec2{} : enclosing ? enclosing->own : windowScroll;
+    }
+
     bool Context::BeginChild(std::string_view name, const ChildOptions& options)
     {
         Window* w = CurrentWindow();
@@ -396,24 +407,22 @@ namespace esia
         // and for a floating region what hides the content below it (hit below its own items, never scrolled)
         const Rect parentClip = w->drawList_.ClipRect();
         const int parentIndex = w->childStack_.empty() ? -1 : w->childStack_.back();
-        Vec2 outer, outerOwn;
-        ScrollOffsets(*w, w->children_, parentIndex, outer, outerOwn);
         if (floating)
         {
             ++w->floating_;
             RecordHit(*w, id, rect, ItemFlags_Background, true);
         }
-        w->children_.push_back({id, parentIndex, rect.Intersect(parentClip), w->floating_, options.flags, outer});
-        const int index = (int)w->children_.size() - 1;
-        // the scroll offsets of this region and its parents change only as each ends (EndScroll): its items' records
-        // take these
-        Window::ChildRecord& record = w->children_.back();
-        ScrollOffsets(*w, w->children_, index, record.total, record.own);
-        w->childStack_.push_back(index);
-
         const Rect content = rect.Expanded(-options.padding.x, -options.padding.y);
         const Rect& in = options.clipInset;
-        w->drawList_.PushClipRect(Rect(content.min.x + in.min.x, content.min.y + in.min.y, content.max.x - in.max.x, content.max.y - in.max.y));
+        const Rect viewport(content.min.x + in.min.x, content.min.y + in.min.y, content.max.x - in.max.x, content.max.y - in.max.y);
+        const auto* enclosing = parentIndex >= 0 ? &w->children_[(std::size_t)parentIndex] : nullptr;
+        const bool inherited = enclosing && parentClip == enclosing->ContentClip();
+        Window::ChildRecord record{id, parentIndex, rect, viewport, parentClip, inherited, w->floating_, options.flags};
+        record.SetOffsets(enclosing, w->scroll_.scroll, scroll);
+        const int index = (int)w->children_.size();
+        w->children_.push_back(record);
+        w->childStack_.push_back(index);
+        w->drawList_.PushClipRect(viewport);
         const Rect clip = w->drawList_.ClipRect();
 
         Window::Frame f;
@@ -642,6 +651,9 @@ namespace esia
         Window* w = hoveredWindow_;
         if ((wheel.x == 0.0f && wheel.y == 0.0f) || !w || activeId_ != 0 || PressBlocked())
             return;
+        // Resolve item and child ownership at the current pointer and scroll offsets before routing the wheel.
+        // NewFrame hit-tests again after the wheel has moved content.
+        const int innermost = HitTest();
         // an item that takes the wheel (ItemFlags_Wheel) is under the mouse - unless the wheel is still turning an area
         // it scrolled, which content moving under the mouse does not take over
         const double since = params_.time - std::max(wheelLatch_[0].time, wheelLatch_[1].time);
@@ -654,12 +666,6 @@ namespace esia
 
         // the innermost scroll child under the mouse that can move that way takes each axis, else its parents,
         // else the window
-        int innermost = -1;
-        if (input_.MouseValid())
-            for (int i = 0; i < (int)w->childrenPrev_.size(); ++i)
-                if ((innermost < 0 || w->childrenPrev_[(std::size_t)i].layer >= w->childrenPrev_[(std::size_t)innermost].layer) &&
-                    ChildClipNow(*w, (std::size_t)i).Contains(input_.MousePos()))
-                    innermost = i;
         const double now = params_.time;
         for (int a = 0; a < 2; ++a)
         {

@@ -48,8 +48,8 @@ code. The architecture around the core (renderer, RHI, text) is in [REWRITE.md](
    last frame lose focus and drag; windows unused for `ContextDesc::retainFrames` frames are freed (with their
    child and item records), and so is unused `State<T>` storage;
 3. popups that were not submitted last frame close; window move / resize is updated;
-4. content moves: smooth scroll areas glide a step, the wheel goes to the innermost scroll area under the mouse that
-   can scroll that way (section 8);
+4. smooth scroll areas glide a step. A wheel event uses the current pointer position and the updated child clips
+   to find its owner before it moves the content (section 8);
 5. the **hit test** (section 4): the hovered window and the front-most item under the mouse from last frame's
    rects, shifted by how far their scroll areas just moved; then per-button **press ownership** for the buttons
    pressed this frame (section 5), a click outside the open popups dismisses them, and a resize starts from a window
@@ -111,7 +111,8 @@ hover in every frame, including the frame a touch moves and presses at once. `It
 
 **Disabled items** (`ItemFlags_Disabled`) are hit like any item: they claim the hover (the item below does not get
 it, a drag on them does not move the window), but `ItemHoverable` returns false and `ButtonBehavior` neither hovers
-nor activates. An item that becomes disabled while active is deactivated by its `ItemAdd`. `ButtonBehavior` takes
+nor activates. Disabling an item clears its active state and keyboard focus. The next Tab or Shift+Tab chooses
+an enabled, focusable item. `ButtonBehavior` takes
 the item flags; when called right after `ItemAdd` for the same id it also uses the flags given there.
 
 **Buttons.** An item made active another way (`SetActiveId` from a key, a field that stays active) is kept alive by
@@ -125,7 +126,9 @@ The UI still receives the release frame.
 
 **Status.** `ItemStatusOf(id)` / `LastItemStatus()` return `{hovered, active, focused, disabled, pressed, visible,
 rect}` as the core knows them this frame - what a theme needs to pick a state color without the widget passing
-flags around.
+flags around. A registered id keeps its original rectangle, visibility and press result through the frame,
+including after other items are submitted. This also applies to items that never participate in hit testing.
+The rectangle comes from `ItemAdd` before clipping. Active state and keyboard focus reflect the time of the query.
 
 ## 5. Input routing: press ownership, keys, Tab, capture
 
@@ -214,9 +217,11 @@ void BeginGroup();  void EndGroup();        // a container with the cursor layou
 ```
 
 `size` > 0 is fixed per axis, otherwise the container fits its content; `fillWidth` takes the available width (minus
-`|size.x|` when `size.x` < 0: WGT's `width = -N` cards). A fitted container offers its children what its parent
+`|size.x|` when `size.x` < 0: WGT's `width = -N` cards). A filled width stays at zero if the reservation takes
+all available space. A fitted container offers its children what its parent
 offers it. The container is laid out as one item of its parent with its padding, and with the baseline of its first
-child (or the provider's).
+child (or the provider's). This baseline is relative to the container's content origin, including while scrolled
+above the top of the display.
 
 **The cursor layout** (no provider) is the default: items go below each other with `LayoutMetrics::itemSpacing`,
 `SameLine`, `NewLine`, `Spacing`, `Indent` work as before, `SetCursorPos` places the next item explicitly.
@@ -359,13 +364,16 @@ bool BeginTooltip();    void EndTooltip();                  // WindowLayer::Tool
 * **Stack.** Open popups form a stack. `OpenPopup` inside a popup keeps the popups up to it (a submenu replaces a
   sibling submenu); outside any popup it replaces the whole stack (one menu at a time). A popup that is not
   submitted in a frame closes.
-* **Placement.** `PopupOptions::pos` and `pivot` (default: the mouse position when opened, pivot top-left);
-  `WindowFlags_AutoSize` by default (on whole pixels, section 7), `minSize`, `maxSize`; kept entirely on screen.
-* **Focus.** An opened popup comes to the front of the overlay layer and takes window focus.
+* **Placement.** `PopupOptions::pos` and `pivot` (default: the mouse position when opened, pivot top-left),
+  `WindowFlags_AutoSize` by default (on whole pixels, section 7), `minSize`, `maxSize`. The display size limits
+  the popup's viewport. Its full measured content remains scrollable.
+* **Focus.** An opened popup comes to the front of the overlay layer and takes window focus. This includes a
+  submenu opened by a mouse press while its parent is under the pointer.
 * **Click-away.** A click outside the popup and its child popups closes them. With
   `PopupOptions::consumeClickAway` (default) the dismissing press belongs to the popup: the item under it does not
   react until the release (iOS behavior); otherwise the click goes through (ImGui behavior).
-* **Escape** closes the top popup when no item claimed it.
+* **Escape** closes the top popup when no item claimed it. A popup closed by Escape or by the application
+  leaves hit testing before the next press, even if that press arrives on the very next frame.
 * **Tooltips** follow the mouse (offset `LayoutMetrics::tooltipOffset`), stay on screen, never take the hover; every
   `BeginTooltip` of a frame adds to the same tooltip window.
 

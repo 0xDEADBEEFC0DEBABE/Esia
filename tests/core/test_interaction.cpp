@@ -593,6 +593,7 @@ ESIA_TEST(Context, ItemStatus)
         h.ctx.ItemAdd(0, Rect(0, 0, 1, 1));
         const ItemStatus later = h.ctx.ItemStatusOf(id);   // looked up by id after other items
         ESIA_CHECK(later.hovered == s.hovered && later.active == s.active && later.rect == Rect(20, 20, 100, 60));
+        ESIA_CHECK(later.pressed == s.pressed && later.focused == s.focused && later.disabled == s.disabled && later.visible == s.visible);
         h.ctx.End();
         h.End();
     };
@@ -607,7 +608,29 @@ ESIA_TEST(Context, ItemStatus)
     frame(0);
     ESIA_CHECK(s.pressed);
     frame(ItemFlags_Disabled);
-    ESIA_CHECK(s.disabled && !s.hovered);
+    ESIA_CHECK(s.disabled && !s.hovered && !s.focused && !h.ctx.Requests().wantCaptureKeyboard);
+}
+
+ESIA_TEST(Context, StatusPreservesNonInteractiveAndClippedItems)
+{
+    Harness h;
+    auto& c = h.ctx;
+    h.Frame();
+    const Id label = c.GetId("label"), partial = c.GetId("partial"), hidden = c.GetId("hidden");
+    const Rect a(20, 55, 200, 75), b(20, 85, 200, 100);
+    ESIA_CHECK(c.ItemAdd(label, a));
+    c.PushClipRect(Rect(25, 80, 80, 110));
+    h.Button("partial", b);
+    ESIA_CHECK(!c.ItemAdd(hidden, a, ItemFlags_Disabled));
+    c.PopClipRect();
+    c.ItemAdd(0, {});
+    ESIA_CHECK(c.ItemStatusOf(label).visible && c.ItemStatusOf(label).rect == a);
+    ESIA_CHECK(c.ItemStatusOf(partial).visible && c.ItemStatusOf(partial).rect == b);
+    ESIA_CHECK(!c.ItemStatusOf(hidden).visible && c.ItemStatusOf(hidden).disabled && c.ItemStatusOf(hidden).rect == a);
+    h.End();
+    h.Frame();
+    ESIA_CHECK(!c.ItemStatusOf(label).visible && !c.ItemStatusOf(partial).visible);
+    h.End();
 }
 
 // Two claimants of one key never both see it, whatever order they are submitted in; the keyboard's owner (an editor)

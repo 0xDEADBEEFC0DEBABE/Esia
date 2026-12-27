@@ -107,6 +107,7 @@ namespace esia
         newItemClaim_ = 0;
         focusOrder_.clear();
         lastItem_ = LastItem();
+        priorItems_.clear();
         keyOwnerPrev_ = keyOwner_;
         keyOwner_.fill(0);
         keyDelivered_.fill(0);
@@ -168,8 +169,12 @@ namespace esia
         const PressOwner leftOwner = pressOwner_[(int)MouseButton::Left];
         if (input_.MouseClicked(MouseButton::Left) && leftOwner != PressOwner::Dismiss)
         {
-            Window* w = hoveredWindow_;
-            if (w && w != root_)
+            // A press can have opened a submenu. Its parent was under the pointer at NewFrame,
+            // but bringing that parent to the front now would cover the submenu.
+            const bool opened = !popups_.empty() && focusedWindow_ && focusedWindow_->id_ == popups_.back().window &&
+                                popups_.back().openFrame == frame_;
+            Window* w = opened ? focusedWindow_ : hoveredWindow_;
+            if (w && w != root_ && (opened || !w->hidden_))
             {
                 FocusWindow(w);
                 if (hitId_ == 0 && hoveredId_ == 0 && newItemClaim_ == 0 && activeId_ == 0 && !(w->flags_ & WindowFlags_NoMove))
@@ -424,8 +429,9 @@ namespace esia
             w->scaleKnown_ = true;
             if (fullyOnScreen)
             {
-                // popups and tooltips lie entirely on screen
-                const Vec2 d = params_.displaySize, size = w->rect_.Size();
+                // Clamp the view, not the measured content. Overflow becomes the popup's scroll range.
+                const Vec2 d = params_.displaySize;
+                const Vec2 size(std::min(w->rect_.Width(), d.x), std::min(w->rect_.Height(), d.y));
                 w->rect_ = Rect::FromSize(Vec2(std::max(0.0f, std::min(w->rect_.min.x, d.x - size.x)), std::max(0.0f, std::min(w->rect_.min.y, d.y - size.y))), size);
             }
             else if (!(w->flags_ & WindowFlags_NoMove) && w->layer_ != WindowLayer::Background)
@@ -516,18 +522,25 @@ namespace esia
         }
     }
 
-    Rect Context::ChildClipNow(const Window& w, std::size_t index) const
+    void Context::UpdateChildClips(Window& w)
     {
-        // a child region moves with its parents' scroll (a floating one stays where it floats)
-        const Window::ChildRecord& c = w.childrenPrev_[index];
-        if (c.flags & ChildFlags_Floating)
-            return c.clip;
-        Vec2 total, own;
-        ScrollOffsets(w, w.childrenPrev_, c.parent, total, own);
-        return c.clip.Translated(c.outer - total);
+        // BeginChild records parents before their descendants. Translate the full viewport, then
+        // intersect it with the parent's current clip. Translating an old intersection loses pixels
+        // entering the view and leaves a strip of invisible content under the pointer on the way out.
+        for (Window::ChildRecord& c : w.childrenPrev_)
+        {
+            const auto* parent = c.parent >= 0 ? &w.childrenPrev_[(std::size_t)c.parent] : nullptr;
+            const auto it = w.childStates_.find(c.id);
+            const Vec2 oldOuter = c.outer;
+            c.SetOffsets(parent, w.scroll_.scroll, it != w.childStates_.end() ? it->second.scroll.scroll : Vec2{});
+            c.rect = c.rect.Translated(oldOuter - c.outer);
+            c.viewport = c.viewport.Translated(oldOuter - c.outer);
+            if (c.inheritClip)
+                c.parentClip = parent->ContentClip();
+        }
     }
 
-    void Context::HitTest()
+    int Context::HitTest()
     {
         // The front-most of last frame's items under the mouse, in the hovered window: a higher layer first
         // (floating children, then content, background items last), then the item submitted (drawn) last. Each
@@ -538,21 +551,19 @@ namespace esia
         hoveredChild_ = 0;
         Window* w = hoveredWindow_;
         if (!w || !input_.MouseValid())
-            return;
+            return -1;
+        UpdateChildClips(*w);
         const Vec2 p = input_.MousePos();
         const Window::HitRecord* best = nullptr;
         for (const Window::HitRecord& h : w->hitsPrev_)
         {
             if (best && h.layer < best->layer)
                 continue;
-            Rect r = h.rect.Intersect(h.clip);
-            if (!h.fixed)
-            {
-                Vec2 total, own;
-                ScrollOffsets(*w, w->childrenPrev_, h.child, total, own);
-                const Vec2 moved = total - h.total, movedOwn = own - h.own;
-                r = h.rect.Translated(-moved).Intersect(h.clip.Translated(movedOwn - moved));
-            }
+            const auto* c = h.child >= 0 ? &w->childrenPrev_[(std::size_t)h.child] : nullptr;
+            const Vec2 moved = h.fixed ? Vec2{} : (c ? c->total : w->scroll_.scroll) - h.total;
+            const Vec2 movedOwn = h.fixed ? Vec2{} : (c ? c->own : w->scroll_.scroll) - h.own;
+            const Rect clip = h.inheritClip ? c->ContentClip() : h.clip.Translated(movedOwn - moved);
+            const Rect r = h.rect.Translated(-moved).Intersect(clip);
             if (r.Contains(p))
                 best = &h;
         }
@@ -563,10 +574,11 @@ namespace esia
         }
         int child = -1;
         for (std::size_t i = 0; i < w->childrenPrev_.size(); ++i)
-            if ((child < 0 || w->childrenPrev_[i].layer >= w->childrenPrev_[(std::size_t)child].layer) && ChildClipNow(*w, i).Contains(p))
+            if ((child < 0 || w->childrenPrev_[i].layer >= w->childrenPrev_[(std::size_t)child].layer) && w->childrenPrev_[i].Visible().Contains(p))
                 child = (int)i;
         if (child >= 0)
             hoveredChild_ = w->childrenPrev_[(std::size_t)child].id;
+        return child;
     }
 
     void Context::UpdatePressOwners()
@@ -738,7 +750,20 @@ namespace esia
     void Context::ClosePopupsFrom(std::size_t index)
     {
         if (index < popups_.size())
+        {
+            // A closed popup may already have been submitted. Exclude it from next frame's hit
+            // test immediately. The dismissing press keeps its original owner through release.
+            for (std::size_t i = index; i < popups_.size(); ++i)
+                for (const auto& w : windows_)
+                    if (w->id_ == popups_[i].window)
+                    {
+                        w->hidden_ = true;
+                        if (focusedWindow_ == w.get())
+                            focusedWindow_ = nullptr;
+                        break;
+                    }
             popups_.erase(popups_.begin() + (std::ptrdiff_t)index, popups_.end());
+        }
     }
 
     void Context::UpdatePopupsAtNewFrame()

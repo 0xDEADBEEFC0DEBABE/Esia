@@ -401,6 +401,130 @@ ESIA_TEST(Context, PopupClickAway)
     frame();
 }
 
+ESIA_TEST(Context, SubmenuKeepsFocusWhenOpenedOnPress)
+{
+    for (auto flags : {0u, (std::uint32_t)ButtonFlags_PressOnClick})
+    {
+        Harness h;
+        auto& c = h.ctx;
+        Window* child = nullptr;
+        ButtonResult row;
+        auto frame = [&] {
+            h.Frame();
+            PopupOptions o;
+            o.pos = {10, 10};
+            o.padding = {0, 0};
+            if (c.BeginPopup(10, o))
+            {
+                if (h.Button("launch", Vec2(200, 100), flags).pressed)
+                    c.OpenPopup(20);
+                o.pos = {70, 30};
+                if (c.BeginPopup(20, o))
+                {
+                    child = c.CurrentWindow();
+                    row = h.Button("row", Vec2(120, 70));
+                    c.EndPopup();
+                }
+                c.EndPopup();
+            }
+            h.End();
+        };
+        c.OpenPopup(10);
+        h.Move({40, 40});
+        frame();
+        frame();
+        frame();
+        h.Down();
+        frame();
+        h.Up();
+        frame();
+        h.Move({100, 50});   // the overlapping part of the two popups
+        frame();
+        frame();
+        ESIA_CHECK(child && c.FocusedWindow() == child && c.WindowsInDrawOrder().back() == child);
+        ESIA_CHECK(row.hovered && !row.pressed);
+        h.Down();
+        frame();
+        h.Up();
+        frame();
+        ESIA_CHECK(c.IsPopupOpen(20) && row.pressed);
+    }
+}
+
+ESIA_TEST(Context, ClosedPopupDoesNotTakeTheNextPress)
+{
+    for (bool escape : {false, true})
+    {
+        Harness h;
+        auto& c = h.ctx;
+        ButtonResult under;
+        auto frame = [&](bool close = false) {
+            h.Frame();
+            h.Win("below", {0, 0}, {300, 200});
+            under = h.Button("under", Rect(30, 30, 250, 150));
+            c.End();
+            PopupOptions o;
+            o.pos = {20, 20};
+            if (c.BeginPopup(10, o))
+            {
+                c.ItemSize({150, 100});
+                if (close)
+                    c.CloseCurrentPopup();
+                c.EndPopup();
+            }
+            h.End();
+        };
+        c.OpenPopup(10);
+        h.Move({50, 50});
+        frame();
+        frame();
+        frame();
+        if (escape)
+            h.KeyDown(Key::Escape);
+        frame(!escape);
+        ESIA_CHECK(!c.IsPopupOpen(10) && !under.pressed);
+        if (escape)
+            h.KeyUp(Key::Escape);
+        h.Down();
+        frame();
+        ESIA_CHECK(under.held);
+        h.Up();
+        frame();
+        ESIA_CHECK(under.pressed);
+    }
+}
+
+ESIA_TEST(Context, OversizedPopupScrollsInsideDisplay)
+{
+    Harness h;
+    auto& c = h.ctx;
+    Window* menu = nullptr;
+    auto frame = [&] {
+        h.Frame();
+        PopupOptions o;
+        o.pos = {740, 530};
+        o.padding = {0, 0};
+        if (c.BeginPopup(10, o))
+        {
+            menu = c.CurrentWindow();
+            for (int i = 0; i < 30; ++i)
+                c.ItemSize({120, 20});
+            c.EndPopup();
+        }
+        h.End();
+    };
+    c.OpenPopup(10);
+    h.Move({760, 100});
+    frame();
+    frame();
+    frame();
+    ESIA_CHECK(menu && menu->GetRect().max.y <= h.display.y && menu->GetRect().min.y >= 0);
+    ESIA_CHECK(menu && menu->ScrollMax().y == 232);
+    h.Wheel(0, -10);
+    frame();
+    ESIA_CHECK(menu && menu->Scroll().y == 232);
+}
+
 ESIA_TEST(Context, PopupStackAndLifetime)
 {
     Harness h;

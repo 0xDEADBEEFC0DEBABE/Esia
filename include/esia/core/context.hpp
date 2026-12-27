@@ -272,7 +272,8 @@ namespace esia
             Vec2 origin;                  // outer top-left
             Vec2 contentOrigin;           // where the content starts (scrolled)
             Vec2 padding;
-            Vec2 fixedSize;               // ContainerOptions / child size (0 = fitted)
+            Vec2 fixedSize;               // ContainerOptions / child size
+            bool fixedWidth = false;      // a fillWidth container may have exactly zero room
             Rect region;                  // work rect of the current slot
             Vec2 cursor, cursorMax;
             int items = 0;                // laid out in it so far (debug checks: an item's place from frame to frame)
@@ -280,7 +281,7 @@ namespace esia
             Vec2 prevLineEnd;
             float prevLineHeight = 0.0f, prevLineBaseline = -1.0f;
             float indent = 0.0f;
-            float firstBaseline = -1.0f;  // absolute y of the first child's baseline
+            float firstBaseline = -1.0f;  // relative to contentOrigin, independent of the scroll position
             bool anyItem = false;
             int childIndex = -1;          // a child region: its record this frame
             ScrollState* scroll = nullptr;
@@ -306,6 +307,7 @@ namespace esia
             int layer;
             int child;                    // innermost child record it is in, -1 = the window's content
             bool fixed;                   // does not scroll (a floating region's own area)
+            bool inheritClip;             // follows the child viewport, without a custom clip
             Vec2 total, own;              // scroll offsets when recorded: all its areas', its innermost area's
             std::uint32_t item;           // the ItemAdd it came after: an item's own records, or another item's
         };
@@ -313,13 +315,16 @@ namespace esia
         {
             Id id;
             int parent;                   // index of the enclosing child record, -1 = the window
-            Rect clip;                    // its rect inside its parent's clip
+            Rect rect, viewport;          // full area and content clip before intersecting the parent's clip
+            Rect parentClip;
+            bool inheritClip;             // parentClip is the enclosing child's content clip
             int layer;
             std::uint32_t flags;
-            Vec2 outer;                   // its parents' scroll offsets when recorded
-            // the offsets that move its items (ScrollOffsets from it), fixed from its BeginChild to its EndChild:
-            // what each of their hit records takes, instead of walking its parents
-            Vec2 total{0.0f, 0.0f}, own{0.0f, 0.0f};
+            Vec2 outer, total, own;       // offsets moving the area, its items and their innermost scroll area
+
+            Rect Visible() const { return rect.Intersect(parentClip); }
+            Rect ContentClip() const { return viewport.Intersect(parentClip); }
+            void SetOffsets(const ChildRecord* enclosing, Vec2 windowScroll, Vec2 scroll);
         };
         struct ChildState
         {
@@ -569,12 +574,13 @@ namespace esia
             std::uint32_t flags = 0;
             bool hovered = false, visible = false, pressed = false;
         };
+        ItemStatus StatusOf(const LastItem& item) const;
 
         Window* BeginWindow(Id id, std::string_view name, const WindowOptions& options, bool fullyOnScreen = false);
         Window* AddWindow(std::string_view name, Id id);
         void FreeUnusedWindows();
         void UpdateHoveredWindow();
-        void HitTest();
+        int HitTest();   // index of the innermost child under the pointer, or -1
         void UpdatePressOwners();
         void UpdatePopupsAtNewFrame();
         void UpdateMoveResize();
@@ -591,8 +597,7 @@ namespace esia
         Id ResizeId(const Window& w) const { return HashString("#resize", w.id_); }
         bool PressBlocked() const;       // a held press belongs to the host or to a popup dismissal
         void RecordHit(Window& w, Id id, const Rect& bb, std::uint32_t itemFlags, bool fixed = false);
-        void ScrollOffsets(const Window& w, const std::vector<Window::ChildRecord>& records, int index, Vec2& total, Vec2& own) const;
-        Rect ChildClipNow(const Window& w, std::size_t index) const;
+        void UpdateChildClips(Window& w);
         void StepSmoothScrolls();
         void ApplyNextScroll(Window::ScrollState& s, bool immediate);
         // debug checks (debug.cpp)
@@ -695,6 +700,7 @@ namespace esia
         bool focusAlive_ = false, focusClaimed_ = false, textInputRequested_ = false;
         std::vector<Id> focusOrder_;
         LastItem lastItem_;
+        std::vector<LastItem> priorItems_;   // this frame's earlier ItemAdds, including non-interactive items
         std::array<PressOwner, (int)MouseButton::Count> pressOwner_{};
         std::function<void(const LaidOutItem&)> observer_;
 
