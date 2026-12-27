@@ -869,6 +869,45 @@ ESIA_TEST(FreeType, CaretStopsAtGraphemesWhereTheGlyphsAre)
     }
 }
 
+ESIA_TEST(FreeType, CaretWrapAndTrimRespectExtendedGraphemes)
+{
+    Fixture f;
+    const text::FontRef fr{f.droid, 16.0f};
+    const auto check = [&](std::string_view value, std::vector<std::uint32_t> offsets) {
+        std::vector<text::CaretStop> stops;
+        f.ts->CaretStops(fr, value, stops);
+        std::vector<std::uint32_t> got;
+        for (const auto& s : stops)
+            got.push_back(s.offset);
+        ESIA_CHECK(got == offsets);
+    };
+    // Indic conjuncts with and without intervening extenders. A ZWNJ breaks the linker sequence.
+    const std::string joined = "\u0915\u094D\u200D\u0937";
+    check(joined, {0, 12});
+    check("\u0915\u093C\u094D\u0937", {0, 12});
+    check("\u0995\u09CD\u09B7", {0, 9});
+    check("\u0915\u094D\u200C\u0937", {0, 9, 12});
+    check("a\u094D\u0937", {0, 4, 7});
+    // A ZWJ between pictographs can be preceded by any number of Extend characters.
+    const std::string emoji = "\U0001F469\U0001F3FD\u200D\U0001F4BB";
+    const std::string separate = "a\u200D\U0001F643";
+    check(emoji, {0, 15});
+    check(separate, {0, 4, 8});
+    check("\U0001F1EF\U0001F1F5\U0001F1E6\U0001F1FA", {0, 8, 16});
+    check("\u0600a", {0, 3});   // a Prepend character
+
+    // One font without these glyphs: shaping can return several clusters per grapheme.
+    const float dots = f.ts->Measure(fr, "\u2026").size.x;
+    for (const std::string& s : {joined, emoji})
+    {
+        const float limit = f.ts->Measure(fr, s).size.x * 0.6f;
+        ESIA_CHECK(f.ts->Measure(fr, s, limit).lines == 1);
+        const auto trimmed = f.ts->Measure(fr, s + "MMMM", dots + limit, text::TextFlags_Ellipsis);
+        ESIA_CHECK_NEAR(trimmed.size.x, dots, 1e-4f);
+    }
+    ESIA_CHECK(f.ts->Measure(fr, separate, f.ts->Measure(fr, separate).size.x * 0.6f).lines == 2);
+}
+
 namespace
 {
     // A text system of fixed-width characters: what the interface's default CaretStops works on

@@ -730,6 +730,51 @@ ESIA_TEST(Threads, DrawQueueQueriesFollowTheCallingThread)
     ESIA_CHECK(queue.SnapToPixel(2.3f) == 2.5f);
 }
 
+ESIA_TEST(Threads, OpenQueueKeepsRasterParamsAcrossWorkerRelease)
+{
+    text::FreeTypeDesc desc;
+    desc.rendering = text::TextRendering::Crisp();
+    Text t(desc);
+    const Rect clip(0, 0, 320, 240);
+    for (bool applicationFrame : {false, true})
+    {
+        std::thread pool([&] {
+            DrawQueue queue({t.system.get(), t.font});
+            queue.SetFrame({clip, applicationFrame ? 2.0f : 1.5f, 10.0});
+            if (applicationFrame)
+                t.system->NewFrame({1.5f, 3.0});
+            queue.Commit();
+            const Vec2 first = queue.Paint().Text({}, t.font, Color::Black(), "Width");
+            const auto epoch = ThreadBatchEpoch();
+            const auto generation = t.system->DrawGeneration();
+            // The next queue frame may already have been delivered. This open batch must keep
+            // its original density and pins rather than pick that one up or revert to 1x.
+            queue.SetFrame({clip, 1.0f, 11.0});
+            t.system->ReleaseThread();
+            t.system->ReleaseThread();
+            ESIA_CHECK(queue.MeasureText(t.font, "Width") == first);
+            ESIA_CHECK(t.system->DrawGeneration() != generation);
+            ESIA_CHECK(queue.Paint().Text({0, 24}, t.font, Color::Black(), "Width") == first);
+            t.system->ReleaseThread();
+            ESIA_CHECK(queue.Paint().Text({0, 48}, t.font, Color::Black(), "Width") == first);
+            ESIA_CHECK(ThreadBatchEpoch() == epoch);
+            queue.Commit();
+            DrawData dd;
+            dd.displaySize = {320, 240};
+            queue.Compose(dd);
+            ESIA_CHECK(dd.lists.size() == 1 && dd.lists[0]->Quads().size() == 15);
+            t.system->ReleaseThread();
+            EndThreadBatch().Release();
+            const Vec2 unscaled = t.system->Measure(t.font, "Width").size;
+            t.system->NewFrame({1.0f, 12.0});
+            ESIA_CHECK(t.system->Measure(t.font, "Width").size == unscaled);
+            ESIA_CHECK(std::fabs(first.x - unscaled.x) > 0.1f);
+            queue.ReleaseThread();
+        });
+        pool.join();
+    }
+}
+
 ESIA_TEST(Threads, DrawQueueSurvivesProducerCacheEviction)
 {
     // Exercise the cache boundary and two misses. Use fresh queues for each operation so that the

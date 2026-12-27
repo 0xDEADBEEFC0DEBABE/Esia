@@ -72,7 +72,10 @@ around a thread's drawing: `EndThreadBatch` returns a `Lease`, released by whoev
 * **a `FreeTypeTextSystem` per thread**: layouts with their placed quads, the smooth-motion history, the draw memo, front
   caches of the atlases, HarfBuzz buffers and scratch. A thread gets one at its first call, found again through a few
   thread-local entries (one compare); a `Painter` finds it once, at its creation (`TextSystem::ThreadSystem`). The slot
-  of a thread that ended goes to the next new thread.
+  of a thread that ended goes to the next new thread. `ReleaseThread()` drops that thread's worker immediately.
+  If a pool resumes drawing in the same open batch, its replacement worker inherits the batch's pixel density
+  and clock without starting a new frame or releasing the other lists' pins. Ending the batch or switching
+  threads discards those parameters. Reacquire a painter from the queue after calling `ReleaseThread()`.
 
 Each thread sees exactly the calls a single thread would have made, in the same order, so it lays out and draws
 exactly what one thread draws (`Threads.TextFromManyThreadsDrawsAsOneThread`: four threads, the pixels of one).

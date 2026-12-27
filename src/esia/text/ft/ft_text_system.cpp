@@ -11,6 +11,7 @@
 #include "esia/text/freetype.hpp"
 #include "esia/text/system_fonts.hpp"
 #include "colr.hpp"
+#include "grapheme.hpp"
 #include "platform_face.hpp"
 #include "png.hpp"
 #include "esia/base/hash.hpp"
@@ -198,6 +199,7 @@ namespace esia::text
             std::uint16_t face = 0;
             hb_script_t script = HB_SCRIPT_COMMON;
             bool rtl = false;           // resolved direction
+            bool graphemeStart = false;
         };
 
         struct Run
@@ -544,8 +546,12 @@ namespace esia::text
                     hb_buffer_destroy(buffer_);
             }
 
-            bool Init()
+            RasterParams FrameParams() const { return params_; }
+
+            bool Init(const RasterParams& params)
             {
+                params_ = params;
+                layoutPixelsPerUnit_ = params.pixelsPerUnit;
                 buffer_ = hb_buffer_create();
                 {
                     std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
@@ -958,11 +964,10 @@ namespace esia::text
                         ++ci;
                     graphemes_.clear();
                     for (std::size_t k = ci; k < cps_.size() && cps_[k].offset < c.end; ++k)
-                        if (k == ci || GraphemeBreakBefore(k))
+                        if (cps_[k].graphemeStart)
                             graphemes_.push_back(cps_[k].offset);
                     const float n = (float)std::max<std::size_t>(graphemes_.size(), 1);
-                    // a cluster that continues a grapheme (a flag or a ZWJ sequence the font has no glyph for) is no stop
-                    for (std::size_t j = GraphemeBreakBefore(ci) ? 0 : 1; j < graphemes_.size(); ++j)
+                    for (std::size_t j = 0; j < graphemes_.size(); ++j)
                     {
                         const float t = (float)j / n;
                         out.push_back({graphemes_[j], rtl ? x1 - (x1 - x0) * t : x0 + (x1 - x0) * t});
@@ -970,58 +975,6 @@ namespace esia::text
                     endX = rtl ? x0 : x1;   // after the last cluster: its trailing edge
                 }
                 out.push_back({(std::uint32_t)text.size(), endX});
-            }
-
-            // Grapheme cluster boundaries (UAX #29) inside a shaped cluster, the rules a caret needs: CR LF stays whole;
-            // marks, ZWJ / ZWNJ, emoji modifiers and tags extend the character before; a pictograph after ZWJ joins
-            // it; regional indicators pair; Hangul jamo form syllables; a consonant after a virama joins the conjunct.
-            // Clusters themselves are whole graphemes (HarfBuzz merges them), so this only splits ligatures.
-            bool GraphemeBreakBefore(std::size_t i) const
-            {
-                if (i == 0 || i >= cps_.size())
-                    return true;
-                const char32_t prev = cps_[i - 1].c, cur = cps_[i].c;
-                if (prev == U'\r' && cur == U'\n')
-                    return false;
-                if (IsControl32(prev) || IsControl32(cur))
-                    return true;
-                const hb_unicode_general_category_t gc = hb_unicode_general_category(unicode_, cur);
-                if (gc == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK || gc == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK ||
-                    gc == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK || cur == 0x200C || cur == 0x200D || (cur >= 0x1F3FB && cur <= 0x1F3FF) ||
-                    (cur >= 0xE0020 && cur <= 0xE007F))
-                    return false;
-                if (prev == 0x200D && (gc == HB_UNICODE_GENERAL_CATEGORY_OTHER_SYMBOL || (cur >= 0x1F000 && cur <= 0x1FAFF)))
-                    return false;
-                if (IsRegionalIndicator(cur) && IsRegionalIndicator(prev))
-                {
-                    std::size_t run = 0;
-                    for (std::size_t k = i; k > 0 && IsRegionalIndicator(cps_[k - 1].c); --k)
-                        ++run;
-                    return run % 2 == 0;
-                }
-                const int hp = HangulKind(prev), hc = HangulKind(cur);
-                if ((hp == kHangulL && hc != 0 && hc != kHangulT) || ((hp == kHangulV || hp == kHangulLV) && (hc == kHangulV || hc == kHangulT)) ||
-                    ((hp == kHangulT || hp == kHangulLVT) && hc == kHangulT))
-                    return false;
-                if (hb_unicode_combining_class(unicode_, prev) == HB_UNICODE_COMBINING_CLASS_VIRAMA && gc == HB_UNICODE_GENERAL_CATEGORY_OTHER_LETTER)
-                    return false;
-                return true;
-            }
-
-            static bool IsControl32(char32_t c) { return c < 0x20 || (c >= 0x7F && c < 0xA0) || c == 0x2028 || c == 0x2029; }
-            static bool IsRegionalIndicator(char32_t c) { return c >= 0x1F1E6 && c <= 0x1F1FF; }
-            static constexpr int kHangulL = 1, kHangulV = 2, kHangulT = 3, kHangulLV = 4, kHangulLVT = 5;
-            static int HangulKind(char32_t c)
-            {
-                if ((c >= 0x1100 && c <= 0x115F) || (c >= 0xA960 && c <= 0xA97C))
-                    return kHangulL;
-                if ((c >= 0x1160 && c <= 0x11A7) || (c >= 0xD7B0 && c <= 0xD7C6))
-                    return kHangulV;
-                if ((c >= 0x11A8 && c <= 0x11FF) || (c >= 0xD7CB && c <= 0xD7FB))
-                    return kHangulT;
-                if (c >= 0xAC00 && c <= 0xD7A3)
-                    return (c - 0xAC00) % 28 == 0 ? kHangulLV : kHangulLVT;
-                return 0;
             }
 
             // ------------------------------------------------------------------ layout and drawing
@@ -2165,12 +2118,14 @@ namespace esia::text
             {
                 cps_.clear();
                 runs_.clear();
+                detail::GraphemeState grapheme;
                 int previous = -1, cjk = -1;
                 for (std::size_t i = 0; i < para.size();)
                 {
                     CodePoint cp;
                     cp.offset = (std::uint32_t)i;
                     cp.c = DecodeUtf8(para, i);
+                    cp.graphemeStart = grapheme.BreakBefore(cp.c);
                     cp.face = PickFace(primary, cp.c, previous, cjk);
                     previous = cp.face;
                     if (cp.face != primary && IsCjk(cp.c))
@@ -2275,6 +2230,9 @@ namespace esia::text
                     const float runSize = Snapped(run.face, size);   // before shaping: a bitmap font's strike
                     const Face& face = *faces_[run.face];
                     hb_buffer_clear_contents(buffer_);
+                    // Preserve character-level clusters for our paragraph-wide grapheme boundaries.
+                    // Actual ligatures still share a cluster and are never split across lines.
+                    hb_buffer_set_cluster_level(buffer_, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
                     // the whole paragraph goes in as context: shaping across run boundaries (Arabic joining) sees it
                     hb_buffer_add_utf8(buffer_, para.data(), (int)para.size(), run.begin, (int)(run.end - run.begin));
                     hb_buffer_set_direction(buffer_, run.rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
@@ -2352,7 +2310,18 @@ namespace esia::text
                     c.space = true;
                     for (std::size_t k = ci; k < cps_.size() && cps_[k].offset < c.end; ++k)
                         c.space = c.space && IsBreakingSpace(cps_[k].c);
-                    clusters_.push_back(c);
+                    // HarfBuzz may split a grapheme across fallback fonts, script runs, or missing
+                    // glyphs. Keep all its parts together for emergency wrapping and ellipsis too.
+                    if (ci < cps_.size() && !cps_[ci].graphemeStart && !clusters_.empty())
+                    {
+                        Cluster& first = clusters_.back();
+                        first.end = c.end;
+                        first.g1 = c.g1;
+                        first.advance += c.advance;
+                        first.space = first.space && c.space;
+                    }
+                    else
+                        clusters_.push_back(c);
                 }
             }
 
@@ -3328,7 +3297,19 @@ namespace esia::text
                 std::lock_guard<std::mutex> lock(slotsMutex_);
                 for (std::unique_ptr<Slot>& slot : slots_)
                     if (slot->thread == me)
-                        Free(*slot);
+                    {
+                        // Drop layouts and scratch immediately. The calling thread can resume the same
+                        // batch through a queue, even after the TLS entry has been displaced.
+                        if (slot->worker && InThreadBatch())
+                        {
+                            slot->resume = slot->worker->FrameParams();
+                            slot->resumeEpoch = ThreadBatchEpoch();
+                        }
+                        if (!InThreadBatch())
+                            slot->thread = 0;
+                        slot->worker.reset();
+                        return;
+                    }
             }
 
         private:
@@ -3336,6 +3317,8 @@ namespace esia::text
             {
                 std::unique_ptr<FreeTypeTextSystem> worker;
                 std::uint64_t thread = 0;   // CurrentThreadToken of its thread; 0: free (slotsMutex_)
+                RasterParams resume;
+                std::uint64_t resumeEpoch = 0;
             };
 
             // The calling thread's worker. A thread's entry can only go stale through its own ReleaseThread, which clears
@@ -3382,7 +3365,12 @@ namespace esia::text
                 for (std::unique_ptr<Slot>& slot : slots_)
                 {
                     if (slot->thread == me)
-                        return *slot;   // (an entry the cache let go)
+                    {
+                        // Do not call NewFrame here: that would end the thread's batch and release its pins.
+                        if (!slot->worker)
+                            slot->worker = NewWorker(InThreadBatch() && slot->resumeEpoch == ThreadBatchEpoch() ? slot->resume : RasterParams{});
+                        return *slot;
+                    }
                     if (slot->thread == 0 && !free)
                         free = slot.get();
                 }
@@ -3390,35 +3378,32 @@ namespace esia::text
                     for (std::unique_ptr<Slot>& slot : slots_)
                         if (!ThreadAlive(slot->thread))
                         {
-                            Free(*slot);   // its thread has ended
+                            slot->worker.reset();   // its thread has ended
                             free = slot.get();
                             break;
                         }
                 if (!free)
                     free = &NewSlot();
+                else if (!free->worker)
+                    free->worker = NewWorker({});
                 free->thread = me;
                 return *free;
+            }
+
+            std::unique_ptr<FreeTypeTextSystem> NewWorker(const RasterParams& params)
+            {
+                auto worker = std::make_unique<FreeTypeTextSystem>(shared_);
+                if (!worker->Init(params))
+                    throw std::bad_alloc();
+                return worker;
             }
 
             Slot& NewSlot()
             {
                 auto slot = std::make_unique<Slot>();
-                slot->worker = std::make_unique<FreeTypeTextSystem>(shared_);
-                if (!slot->worker->Init())
-                    throw std::bad_alloc();
+                slot->worker = NewWorker({});
                 slots_.push_back(std::move(slot));
                 return *slots_.back();
-            }
-
-            // A slot back to the pool with a fresh worker (layouts, scratch): the thread that had it ended, or cleared its
-            // own entry (ReleaseThread)
-            void Free(Slot& slot)
-            {
-                slot.thread = 0;
-                auto worker = std::make_unique<FreeTypeTextSystem>(shared_);
-                if (!worker->Init())
-                    throw std::bad_alloc();
-                slot.worker = std::move(worker);
             }
 
             SharedText shared_;

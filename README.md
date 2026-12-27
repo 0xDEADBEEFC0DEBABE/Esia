@@ -390,6 +390,10 @@ Known issues (no device-loss handling yet; sRGB targets blend in linear light) a
 
 ## Third-party
 
+The text system uses Unicode 16.0.0 character properties for grapheme boundaries. See the
+[Unicode data license](src/esia/text/ft/unicode/LICENSE.txt) and the
+[table generator](tools/unicode/build_grapheme_data.py). The table is included in the source tree.
+
 The text tests use DroidSans (Apache License 2.0), Karla and a subset of Noto Sans SC (SIL Open Font License 1.1) in
 `tests/fonts` ([its README](tests/fonts/README.md)). With `ESIA_TEXT_FREETYPE` on (the default), FreeType (FreeType
 License) and HarfBuzz (MIT) come from the system or are downloaded at configure time and built from source:
