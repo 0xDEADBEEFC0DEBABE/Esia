@@ -1,7 +1,7 @@
 // Esia - the renderer on fixed workloads: what a frame costs the CPU to build (Painter and text into a draw list) and
 // to submit (Renderer::Render: plan, upload, commands), and what it costs the GPU where the device has timestamps.
 //
-//   esia_bench [--backend d3d11] [--scene all|text|widgets|widgets-flat|shapes|glass|...] [--frames 600] [--warmup 60]
+//   esia_bench [--backend d3d11] [--scene all|text|text-replay|widgets|widgets-flat|shapes|glass|...] [--frames 600] [--warmup 60]
 //              [--size 1600x1000] [--hdr] [--light] [--in-flight]
 //
 // The glass scenes: as they are, with RenderParams::targetStatic (unchanged captures reused), with a background that
@@ -57,6 +57,44 @@ namespace
             return v[i];
         }
     };
+
+    // Separate CPU benchmark: how much checking a batch of static text costs before replay.
+    // No wall-clock threshold. The smoke test requires every preflight to succeed.
+    int TextReplay(text::TextSystem& ts, text::FontId font, int frames, int warmup)
+    {
+        auto rendering = ts.Rendering();
+        rendering.smoothMotion = true;
+        ts.SetRendering(rendering);
+        ts.NewFrame({});
+        DrawList dl;
+        dl.Reset(Rect(0, 0, 3200, 1200));
+        std::vector<text::DrawNote> notes;
+        ts.SetDrawNotes(&notes);
+        for (int i = 0; i < 2000; ++i)
+            ts.Draw(dl, {font, 16}, Vec2((float)(i % 40) * 80, (float)(i / 40) * 22), Color::Black(), "Ready");
+        ts.SetDrawNotes(nullptr);
+        if (notes.size() != 2000)
+            return 1;
+        ts.NewFrame({});
+        for (std::size_t count : {250u, 500u, 1000u, 2000u})
+        {
+            Series us;
+            const std::span<const text::DrawNote> batch(notes.data(), count);
+            for (int i = -warmup; i < frames; ++i)
+            {
+                const auto start = Clock::now();
+                if (!ts.CanReplayDraws(batch))
+                {
+                    std::fprintf(stderr, "text-replay: unexpected miss at %zu notes\n", count);
+                    return 1;
+                }
+                if (i >= 0)
+                    us.v.push_back(Ms(start, Clock::now()) * 1000.0);
+            }
+            std::printf("text-replay %4zu notes: CanReplayDraws p50 %.2f us, p99 %.2f us\n", count, us.At(0.5), us.At(0.99));
+        }
+        return 0;
+    }
 
     struct Bench
     {
@@ -217,7 +255,7 @@ int main(int argc, char** argv)
             inFlight = true;
         else
         {
-            std::fprintf(stderr, "usage: esia_bench [--backend name] [--scene all|text|widgets|widgets-flat|shapes|glass|...] [--frames n] "
+            std::fprintf(stderr, "usage: esia_bench [--backend name] [--scene all|text|text-replay|widgets|widgets-flat|shapes|glass|...] [--frames n] "
                                  "[--warmup n] [--size WxH] [--fonts dir] [--hdr] [--light] [--in-flight]\n");
             return 2;
         }
@@ -268,6 +306,8 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "esia_bench: no DroidSans.ttf in %s\n", fonts.c_str());
         return 1;
     }
+    if (scene == "text-replay")
+        return TextReplay(*ts, b.font, frames, warmup);
     b.width = (float)width;
     b.height = (float)height;
 

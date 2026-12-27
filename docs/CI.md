@@ -9,9 +9,16 @@ of every test and every conformance scene to the job's summary (`.github/scripts
 conformance images, the diff images of failures, the CTest JUnit file and the test logs as an artifact named after the
 job (kept 14 days).
 
-A conformance test that finds no device for its backend exits with 77 and CTest shows it as *skipped*, not passed.
-`ctest_report.py --require <regex>` turns a skipped test into a failure for the tests a job exists to run, so a
-runner image that loses a driver cannot turn a job green by skipping everything.
+A conformance test that finds no device for its backend exits with 77 and CTest marks it as *skipped*.
+`ctest_report.py --suite windows|linux|macos|tsan|asan` checks every expected test name independently against
+the JUnit report. The lists live in the script so that disabling a backend at configure time leaves a visible
+gap. Each required test must be present and run, including both conformance modes for each required GPU backend.
+An additional `--require` takes one exact CTest name and can be repeated. Use `--suite` in place of the old
+grouped regular expressions. The workflow-specific known scene exceptions still apply.
+
+Both Windows presets build with `ESIA_DOTNET_TESTS=ON` and require `esia_csharp_check`, which compares the
+C and C# drawing results. The Linux workflow runs the report tests, also runnable locally with
+`python3 -B .github/scripts/test_ctest_report.py`.
 
 * [1. Jobs](#1-jobs)
 * [2. What CI proves and what it does not](#2-what-ci-proves-and-what-it-does-not)
@@ -162,8 +169,7 @@ export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LIBGL_ALWAYS_SOFTWAR
 cmake --preset linux-clang -DESIA_WERROR=ON -DESIA_BACKEND_OPENGL=ON -DESIA_BACKEND_VULKAN=ON -DESIA_BACKEND_METAL=ON
 cmake --build --preset linux-clang
 ctest --preset linux-clang --output-junit ctest-junit.xml --test-output-size-passed 65536
-python3 .github/scripts/ctest_report.py build/linux-clang/ctest-junit.xml \
-    --require 'esia_conformance_(null|opengl|gles|vulkan)(_frames)?'
+python3 .github/scripts/ctest_report.py build/linux-clang/ctest-junit.xml --suite linux
 python3 tools/shaders/build_shaders.py --check                    # the shaders job
 
 # windows-mingw-cross
@@ -184,12 +190,13 @@ Windows, from an "x64 Native Tools Command Prompt for VS 2022" with LLVM first o
 vcpkg install freetype harfbuzz --triplet x64-windows
 set ESIA_D3D_DRIVER=warp
 set ESIA_D3D_DEBUG=1
-cmake --preset windows-clang-cl -DESIA_WERROR=ON -DESIA_BACKEND_D3D9=ON -DESIA_BACKEND_D3D10=ON ^
+cmake --preset windows-clang-cl -DESIA_WERROR=ON -DESIA_DOTNET_TESTS=ON -DESIA_BACKEND_D3D9=ON -DESIA_BACKEND_D3D10=ON ^
     -DESIA_BACKEND_D3D11=ON -DESIA_BACKEND_D3D12=ON -DESIA_BACKEND_OPENGL=ON -DESIA_BACKEND_VULKAN=ON ^
     -DESIA_BACKEND_METAL=ON -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake ^
     -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=%CD%/cmake/toolchains/clang-cl-windows.cmake
 cmake --build --preset windows-clang-cl
-ctest --preset windows-clang-cl
+ctest --preset windows-clang-cl --output-junit ctest-junit.xml
+python .github/scripts/ctest_report.py build/windows-clang-cl/ctest-junit.xml --suite windows --require esia_rhi_metal_tests
 ```
 
 Leave `ESIA_D3D_DRIVER` unset to test the machine's GPU instead of WARP. To reproduce the Mesa part, put

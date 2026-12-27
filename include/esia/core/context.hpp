@@ -482,7 +482,8 @@ namespace esia
         void SetMouseCursor(MouseCursor c) { requests_.cursor = c; }
 
         // ---- keys (docs/UI_CORE.md, section 5)
-        // Claims a key for `owner` this frame and the next: other ids asking KeyPressed / KeyDown get false.
+        // Claims hold this frame and the next. Claim before querying for keyboard priority. A successful
+        // KeyPressed or KeyDown by a claimant fixes that key's owner for the rest of this frame.
         void ClaimKey(Key key, Id owner);
         void ClaimKeyboard(Id owner);    // every key
         Id KeyOwner(Key key) const;
@@ -581,6 +582,7 @@ namespace esia
         void EndMoveResize(Id expected);
         void StartResize();
         void UpdateWheel();
+        bool RouteKey(Key key, Id asker) const;
         void UpdateTabNavigation();
         void KeepOnScreen(Window& w) const;
         float MonitorScale(const Rect& r) const;
@@ -698,6 +700,7 @@ namespace esia
 
         // key ownership: this frame's claims and last frame's
         std::array<Id, (int)Key::Count> keyOwner_{}, keyOwnerPrev_{};
+        mutable std::array<Id, (int)Key::Count> keyDelivered_{};   // claimant that already saw the key this frame
         Id keyboardOwner_ = 0, keyboardOwnerPrev_ = 0;
         bool anyKeyClaim_ = false;
 

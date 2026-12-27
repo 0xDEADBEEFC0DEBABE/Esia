@@ -1425,6 +1425,7 @@ namespace esia::conformance
             reused.golden = "glass";
             reused.tolerance = glassTolerance;
             reused.repeat = 3;
+            reused.checkGlassUpdate = true;
             Scene& shapesFx = add("shapes_fx", "the shapes scene with its plain shapes as FX instances (PainterEnv::quadShapes off): the pixels of the quads",
                                   &Shapes);
             shapesFx.golden = "shapes";

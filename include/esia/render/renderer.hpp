@@ -107,7 +107,8 @@ namespace esia::render
         // region, pyramid and the content drawn under it are the same now - its copy and blur are still in the
         // pyramid (Stats().reusedCaptures). Only when the target's own content under the glass is the same as well: set
         // this when the host gives the target the same content before every frame (it clears it to one color, or
-        // draws the same background). Content that animates by itself (shimmer, user effects, host callbacks) is never
+        // draws the same background). Updating an Esia texture invalidates captures that depend on it.
+        // Content that animates by itself (shimmer, user effects, host callbacks) is never
         // taken for unchanged.
         bool targetStatic = false;
         // ... and with a live background (a game under an overlay): a capture of the same region and pyramid serves for

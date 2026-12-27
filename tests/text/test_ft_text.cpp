@@ -227,6 +227,24 @@ ESIA_TEST(FreeType, BreaksLinesAndTrims)
     ESIA_CHECK(f.ts->Measure(fr, "short", 120.0f, text::TextFlags_Ellipsis).size.x == f.ts->Measure(fr, "short").size.x);
 }
 
+ESIA_TEST(FreeType, EllipsisNeedsRoomForTheDots)
+{
+    Fixture f;
+    const text::FontRef fr{f.droid, 16.0f};
+    const auto dots = f.ts->Measure(fr, "\xE2\x80\xA6");
+    const float width = dots.size.x;
+    for (float limit : {1.0f, width - 0.25f, width, width + 0.25f})
+    {
+        DrawList dl = NewList();
+        const auto m = f.ts->Measure(fr, "Title", limit, text::TextFlags_Ellipsis);
+        ESIA_CHECK(m.lines == 1 && m.size.y == dots.size.y);
+        ESIA_CHECK_NEAR(m.size.x, limit < width ? 0.0f : width, 1e-4f);
+        const Vec2 size = f.ts->Draw(dl, fr, Vec2(), Color::Black(), "Title", limit, text::TextFlags_Ellipsis);
+        ESIA_CHECK(size == m.size);
+        ESIA_CHECK(Quads(dl).size() == (limit < width ? 0u : 1u));
+    }
+}
+
 ESIA_TEST(FreeType, AlignsLinesInTheColumn)
 {
     Fixture f;
@@ -642,6 +660,76 @@ ESIA_TEST(FreeType, CachesLayoutsAndGlyphs)
     f.ts->Draw(dl, fr, Vec2(0.25f, 60), Color::Black(), "cache me");
     f.textures.TakeChanges(changes);
     ESIA_CHECK(!changes.empty());
+}
+
+ESIA_TEST(FreeType, RecycledLayoutsStartEmptyAndAtRest)
+{
+    text::FreeTypeDesc desc;
+    desc.rendering.smoothMotion = true;
+    Fixture f(desc);
+    const text::FontRef fr{f.droid, 16.0f};
+    // Overflow the layout cache and let the unused entries age out. All the spare nodes have the same parameters.
+    {
+        DrawList dl = NewList();
+        for (int i = 0; i < 2048; ++i)
+            f.ts->Draw(dl, fr, Vec2(4, 4), Color::Black(), "Item " + std::to_string(i));
+    }
+    for (int i = 0; i < 150; ++i)
+        f.ts->NewFrame({});
+
+    const auto empty = f.ts->Measure(fr, "");
+    ESIA_CHECK(empty.layout != 0 && empty.size.x == 0 && empty.lines == 1 && empty.size.y > 0);
+    DrawList dl = NewList();
+    ESIA_CHECK(f.ts->Draw(dl, fr, Vec2(), Color::Black(), "") == empty.size);
+    ESIA_CHECK(Quads(dl).empty());
+
+    // The first draw of another new label must not inherit an evicted label's position.
+    std::vector<text::DrawNote> notes;
+    f.ts->SetDrawNotes(&notes);
+    f.ts->Draw(dl, fr, Vec2(40, 40), Color::Black(), "New label");
+    f.ts->SetDrawNotes(nullptr);
+    ESIA_CHECK(notes.size() == 1 && notes[0].rest == 1.0f);
+}
+
+ESIA_TEST(FreeType, ReplayChecksLeaveMotionUntouched)
+{
+    text::FreeTypeDesc desc;
+    desc.rendering.smoothMotion = true;
+    Fixture f(desc);
+    const text::FontRef fr{f.droid, 16.0f};
+    DrawList dl = NewList();
+    std::vector<text::DrawNote> notes;
+    f.ts->SetDrawNotes(&notes);
+    for (int i = 0; i < 16; ++i)
+    {
+        const Vec2 pos(10, 25.0f * (float)i);
+        const char* label = i % 2 ? "A" : "B";
+        f.ts->DrawOutline(dl, fr, pos, text::TextOutline{1, Color::White()}, label);
+        f.ts->Draw(dl, fr, pos, Color::Black(), label);
+    }
+    f.ts->SetDrawNotes(nullptr);
+    ESIA_CHECK(notes.size() == 32);
+    if (notes.size() != 32)
+        return;
+
+    // A late failure, followed by two successful checks, must consume no draws.
+    f.ts->NewFrame({});
+    auto moved = notes;
+    moved.back().pos.x += 50;
+    ESIA_CHECK(!f.ts->CanReplayDraws(moved));
+    ESIA_CHECK(!f.ts->ReplayDraws(moved));
+    ESIA_CHECK(f.ts->CanReplayDraws(notes));
+    ESIA_CHECK(f.ts->CanReplayDraws(notes));
+
+    // Split between the outline and fill of the fourth label. Each layout and draw kind has its own cursor.
+    const std::span<const text::DrawNote> all(notes);
+    ESIA_CHECK(f.ts->ReplayDraws(all.first(7)));
+    ESIA_CHECK(!f.ts->CanReplayDraws(all));
+    ESIA_CHECK(f.ts->CanReplayDraws(all.subspan(7)));
+    ESIA_CHECK(f.ts->ReplayDraws(all.subspan(7)));
+    ESIA_CHECK(!f.ts->CanReplayDraws(all.subspan(7)));
+    f.ts->NewFrame({});
+    ESIA_CHECK(f.ts->ReplayDraws(all));
 }
 
 ESIA_TEST(FreeType, AtlasStartsOverWhenFull)

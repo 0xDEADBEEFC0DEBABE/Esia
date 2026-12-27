@@ -109,6 +109,7 @@ namespace esia
         lastItem_ = LastItem();
         keyOwnerPrev_ = keyOwner_;
         keyOwner_.fill(0);
+        keyDelivered_.fill(0);
         keyboardOwnerPrev_ = keyboardOwner_;
         keyboardOwner_ = 0;
         anyKeyClaim_ = false;
@@ -152,6 +153,11 @@ namespace esia
         popupStack_.clear();
         if (checks_)
             RunDebugChecks();
+
+        // A clipped item may have called ItemAdd but skipped ButtonBehavior on release. End its press
+        // here so it cannot block other items or click when it comes back into view.
+        if (activeByMouse_ && !input_.MouseDown(activeButton_))
+            ClearActiveId();
 
         // keys nobody claimed act now, after every widget had its chance
         UpdateTabNavigation();

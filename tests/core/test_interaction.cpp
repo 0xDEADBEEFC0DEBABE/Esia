@@ -83,6 +83,44 @@ ESIA_TEST(Context, PressOwnershipUiDragOut)
     ESIA_CHECK(!h.ctx.Requests().wantCaptureMouse);
 }
 
+// A button scrolled out of view still calls ItemAdd but can skip ButtonBehavior until it comes back.
+ESIA_TEST(Context, ReleaseWhileClipped)
+{
+    for (bool touch : {false, true})
+    {
+        Harness h;
+        const auto flags = touch ? ButtonFlags_PressOnClick : ButtonFlags_None;
+        ButtonResult a, b;
+        const auto frame = [&](bool clipped) {
+            h.Frame();
+            const Id id = h.ctx.GetId("a");
+            const Rect r = clipped ? Rect(10, 900, 60, 950) : Rect(10, 10, 60, 60);
+            a = h.ctx.ItemAdd(id, r) ? h.ctx.ButtonBehavior(id, r, flags) : ButtonResult{};
+            b = h.Button("b", Rect(100, 10, 160, 60));
+            h.End();
+        };
+        h.Move({30, 30});
+        frame(false);
+        touch ? h.TouchDown() : h.Down();
+        frame(false);
+        ESIA_CHECK(!a.pressed && (touch ? h.ctx.ActiveIdYieldsToScroll() : a.held));
+        frame(true);
+        ESIA_CHECK(h.ctx.ActiveId() != 0);   // clipping alone does not cancel a drag
+        touch ? h.TouchUp() : h.Up();
+        frame(true);
+        ESIA_CHECK(h.ctx.ActiveId() == 0 && h.ctx.Requests().wantCaptureMouse);
+        h.Move({400, 300});
+        frame(true);
+        ESIA_CHECK(!h.ctx.Requests().wantCaptureMouse && !h.ctx.Requests().wantCaptureKeyboard);
+        h.Move({125, 25});
+        frame(true);
+        ESIA_CHECK(b.hovered);
+        h.Move({30, 30});
+        frame(false);
+        ESIA_CHECK(!a.pressed);
+    }
+}
+
 // bug 3: ContentRegionAvail().y is the visible content height at the top, whatever the scroll
 ESIA_TEST(Context, ContentRegionAvailIgnoresScroll)
 {
@@ -511,6 +549,35 @@ ESIA_TEST(Context, TabNavigationAfterWidgets)
     frame();
 }
 
+ESIA_TEST(Context, ShiftTabUsesModifiersAtPress)
+{
+    Harness h;
+    const auto frame = [&](double dt) {
+        h.Frame(dt);
+        for (Id i = 1; i <= 3; ++i)
+        {
+            const float x = 40.0f * (float)i;
+            h.ctx.ItemAdd(i, Rect(x, 0, x + 30, 25), ItemFlags_Focusable);
+        }
+        h.End();
+    };
+    h.KeyDown(Key::LeftShift, Mod_Shift);
+    h.ctx.SetKeyboardFocusId(2);
+    frame(0.01);
+    h.KeyDown(Key::Tab, Mod_Shift);
+    h.KeyUp(Key::LeftShift);
+    frame(0.01);
+    ESIA_CHECK(h.ctx.KeyboardFocusId() == 1);
+    frame(0.30);   // Tab repeats with Shift up
+    ESIA_CHECK(h.ctx.KeyboardFocusId() == 2);
+    h.KeyUp(Key::Tab);
+    frame(0.01);
+    h.KeyDown(Key::Tab);
+    h.KeyDown(Key::LeftShift, Mod_Shift);
+    frame(0.01);
+    ESIA_CHECK(h.ctx.KeyboardFocusId() == 3);
+}
+
 ESIA_TEST(Context, ItemStatus)
 {
     Harness h;
@@ -601,6 +668,54 @@ ESIA_TEST(Context, KeyOwnershipConflicts)
         h.KeyUp(Key::Enter);
         nested(order == 0);
     }
+}
+
+// Enter arrives on the first frame with claims. Declaring both owners before querying gives the editor
+// priority either way. An immediate successful query cannot be delivered again to a later claimant.
+ESIA_TEST(Context, FirstEnterHasOneOwner)
+{
+    const Id dialog = 1, editor = 2;
+    for (bool editorFirst : {false, true})
+        for (bool immediate : {false, true})
+        {
+            Harness h;
+            h.KeyDown(Key::Enter);
+            h.KeyDown(Key::Left);
+            h.Frame();
+            if (editorFirst)
+                h.ctx.ClaimKeyboard(editor);
+            h.ctx.ClaimKey(Key::Enter, dialog);
+            const bool dialogSaw = immediate && h.ctx.KeyPressed(Key::Enter, dialog, false);
+            if (!editorFirst)
+                h.ctx.ClaimKeyboard(editor);
+            const Id owner = immediate && !editorFirst ? dialog : editor;
+            const Id other = owner == dialog ? editor : dialog;
+            ESIA_CHECK(dialogSaw == (owner == dialog));
+            ESIA_CHECK(h.ctx.KeyOwner(Key::Enter) == owner);
+            ESIA_CHECK(h.ctx.KeyPressed(Key::Enter, owner, false) && h.ctx.KeyDown(Key::Enter, owner));
+            ESIA_CHECK(!h.ctx.KeyPressed(Key::Enter, other, false) && !h.ctx.KeyDown(Key::Enter, other));
+            ESIA_CHECK(h.ctx.KeyPressed(Key::Left, editor, false));   // other keys go to the editor immediately
+            h.End();
+            h.Frame();
+            ESIA_CHECK(h.ctx.KeyDown(Key::Enter, editor) && !h.ctx.KeyDown(Key::Enter, dialog));
+            h.End();
+        }
+}
+
+ESIA_TEST(Context, KeyDownAndKeyPressedShareOwner)
+{
+    Harness h;
+    const Id dialog = 1, editor = 2;
+    h.KeyDown(Key::Enter);
+    h.Frame();
+    h.ctx.ClaimKey(Key::Enter, dialog);
+    h.ctx.ClaimKey(Key::Escape, dialog);
+    ESIA_CHECK(h.ctx.KeyDown(Key::Enter, dialog));
+    ESIA_CHECK(!h.ctx.KeyDown(Key::Escape, dialog));   // an unsuccessful query leaves ownership open
+    h.ctx.ClaimKeyboard(editor);
+    ESIA_CHECK(h.ctx.KeyPressed(Key::Enter, dialog) && !h.ctx.KeyPressed(Key::Enter, editor));
+    ESIA_CHECK(h.ctx.KeyOwner(Key::Escape) == editor);
+    h.End();
 }
 
 // Content that scrolls under a still mouse (the wheel, a glide) is hit where it is now, in the same frame

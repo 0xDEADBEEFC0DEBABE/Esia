@@ -21,6 +21,7 @@
 //
 // Exit code: 1 when a scene failed (or nothing ran), else 77 when every scene was skipped - no device for the backend
 // on this machine; CTest reports that as skipped (SKIP_RETURN_CODE), not passed - else 0.
+#include "esia/render/painter.hpp"
 #include "esia/render/renderer.hpp"
 #include "esia/rhi/backend_registry.hpp"
 #include "esia/rhi/null_device.hpp"
@@ -265,6 +266,44 @@ namespace
         return true;
     }
 
+    // The host clears to the same color every time. Changing only an Esia image must refresh the glass over it.
+    // Compare with an uncached rendering on the same device, independently of cross-backend image tolerances.
+    Result CheckGlassUpdate(rhi::Device& dev, rhi::Texture target, const Scene& scene, std::string& detail)
+    {
+        const int x = scene.width / 2, y = scene.height / 2;
+        const std::uint8_t red[] = {230, 64, 43, 255}, blue[] = {20, 91, 191, 255};
+        SceneFrame frame;
+        frame.data.displaySize = Vec2((float)scene.width, (float)scene.height);
+        const TextureId id = frame.textures.Create({TextureFormat::RGBA8, 1, 1}, red);
+        Painter p(frame.NewList());
+        p.Image(id, Rect(Vec2(), frame.data.displaySize), 0);
+        GlassMaterial glass;
+        glass.blur = 10;
+        glass.noise = 0;
+        p.Rect(Rect(36, 28, (float)scene.width - 36, (float)scene.height - 28), Style().Radius(28).Glass(glass));
+        render::Renderer renderer(dev);
+        std::vector<std::uint8_t> center[3];
+        for (int i = 0; i < 3; ++i)
+        {
+            render::RenderParams params;
+            params.targetStatic = i < 2;
+            if ((i == 1 && !frame.textures.Update(id, 0, 0, 1, 1, blue)) || !ClearTarget(dev, target) ||
+                !renderer.Render(frame.data, &frame.textures, target, params) ||
+                !dev.ReadPixels(target, {x, y, x + 1, y + 1}, center[i]) || center[i].size() != 4)
+            {
+                detail = "glass update: render or readback failed on frame " + std::to_string(i + 1);
+                return Result::Fail;
+            }
+        }
+        if (center[0][0] <= center[0][2] || center[2][2] <= center[2][0] || center[1] != center[2])
+        {
+            detail = "glass update: expected red, then blue matching the uncached frame";
+            return Result::Fail;
+        }
+        detail += ", updated glass matches uncached";
+        return Result::Pass;
+    }
+
     Result RenderAndCheck(const Options& o, const rhi::BackendInfo& backend, const Scene& scene, rhi::HeadlessDevice& h, std::string& detail)
     {
         rhi::Device& dev = *h.device;
@@ -355,7 +394,9 @@ namespace
             return Result::Skip;
         }
         adapter = h.adapter;
-        const Result r = RenderAndCheck(o, backend, scene, h, detail);
+        Result r = RenderAndCheck(o, backend, scene, h, detail);
+        if (r == Result::Pass && scene.checkGlassUpdate && h.device->GetCaps().readback)
+            r = CheckGlassUpdate(*h.device, h.target, scene, detail);
         // counted after the readback: reading back is checked too
         if (const std::uint32_t messages = h.device->ValidationErrors())
         {

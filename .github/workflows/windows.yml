@@ -74,6 +74,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: .NET SDK for the C and C# rendering comparison
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
       - name: MSVC environment (x64)
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -224,7 +229,7 @@ jobs:
           if ('${{ matrix.preset }}' -eq 'windows-clang-cl') {
             $chain = @("-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=$env:GITHUB_WORKSPACE/cmake/toolchains/clang-cl-windows.cmake")
           }
-          cmake --preset ${{ matrix.preset }} -DESIA_WERROR=ON `
+          cmake --preset ${{ matrix.preset }} -DESIA_WERROR=ON -DESIA_DOTNET_TESTS=ON `
             -DESIA_BACKEND_D3D9=ON -DESIA_BACKEND_D3D10=ON -DESIA_BACKEND_D3D11=ON -DESIA_BACKEND_D3D12=ON `
             -DESIA_BACKEND_OPENGL=ON -DESIA_BACKEND_VULKAN=ON -DESIA_BACKEND_METAL=ON `
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
@@ -305,9 +310,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: >
           python .github/scripts/ctest_report.py build/${{ matrix.preset }}/ctest-junit.xml --title ${{ matrix.preset }}
-          --require 'esia_conformance_(null|d3d10|d3d11|d3d12|opengl|gles)(_frames)?'
-          --require 'esia_rhi_d3d(9|10|11|12|_shader|_device)_tests' --require 'esia_rhi_opengl_tests'
-          --require 'esia_text_ft_tests'
+          --suite windows --require esia_rhi_metal_tests
           --known-failure "$env:KNOWN_WARP" --known-failure "$env:KNOWN_WARP_PATHS"
           --not-run "$env:NOT_RUN_D3D9" --not-run "$env:NOT_RUN_VULKAN"
 

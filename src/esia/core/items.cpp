@@ -374,9 +374,7 @@ namespace esia
     }
 
     // ------------------------------------------------------------------ keys
-    // Ownership never depends on the order widgets are submitted in: a claim is refused when another id claimed the
-    // key earlier this frame, or owned it last frame (it keeps it while it renews the claim; a newcomer gets it the
-    // frame after the old owner stops). So two claimants never both see a key.
+    // Within each kind of claim, the previous owner has the first chance to renew it.
     void Context::ClaimKey(Key key, Id owner)
     {
         if ((std::size_t)key >= keyOwner_.size() || owner == 0)
@@ -398,12 +396,13 @@ namespace esia
 
     Id Context::KeyOwner(Key key) const
     {
-        // The keyboard's owner (the editor that edits) outranks per-key claims: a dialog's Enter does not take the
-        // Enter of the multiline field inside it. This frame's claims, then last frame's (they still hold for the
-        // widgets submitted before their owner renews them).
+        // A keyboard claim outranks an individual key claim until a claimant sees that key. A later
+        // claim cannot take back an action a widget already performed.
         if ((std::size_t)key >= keyOwner_.size())
             return 0;
         const std::size_t k = (std::size_t)key;
+        if (keyDelivered_[k] != 0)
+            return keyDelivered_[k];
         if (keyboardOwner_ != 0)
             return keyboardOwner_;
         if (keyboardOwnerPrev_ != 0)
@@ -413,20 +412,25 @@ namespace esia
         return keyOwnerPrev_[k];
     }
 
-    bool Context::KeyPressed(Key key, Id asker, bool repeat) const
+    bool Context::RouteKey(Key key, Id asker) const
     {
         const Id owner = KeyOwner(key);
-        if (owner != 0 && owner != asker)
+        if (owner == 0)
+            return true;   // unclaimed keys remain observable by every widget
+        if (owner != asker)
             return false;
-        return input_.KeyPressed(key, repeat);
+        keyDelivered_[(std::size_t)key] = owner;
+        return true;
+    }
+
+    bool Context::KeyPressed(Key key, Id asker, bool repeat) const
+    {
+        return input_.KeyPressed(key, repeat) && RouteKey(key, asker);
     }
 
     bool Context::KeyDown(Key key, Id asker) const
     {
-        const Id owner = KeyOwner(key);
-        if (owner != 0 && owner != asker)
-            return false;
-        return input_.KeyDown(key);
+        return input_.KeyDown(key) && RouteKey(key, asker);
     }
 
     void Context::UpdateTabNavigation()
@@ -434,7 +438,9 @@ namespace esia
         // after the widgets: an editor that keeps Tab claimed it, and this frame's focusable items are all known
         if (!input_.KeyPressed(Key::Tab) || KeyOwner(Key::Tab) != 0 || focusOrder_.empty() || activeId_ != 0)
             return;
-        const bool back = (input_.Mods() & Mod_Shift) != 0;
+        // Take Shift at the press, even if released later in the same frame. Repeats follow live modifiers.
+        const auto mods = input_.KeyPressed(Key::Tab, false) ? input_.KeyMods(Key::Tab) : input_.Mods();
+        const bool back = (mods & Mod_Shift) != 0;
         const auto it = std::find(focusOrder_.begin(), focusOrder_.end(), focusId_);
         const int n = (int)focusOrder_.size();
         int i = it == focusOrder_.end() ? (back ? n - 1 : 0) : (int)(it - focusOrder_.begin()) + (back ? -1 : 1);

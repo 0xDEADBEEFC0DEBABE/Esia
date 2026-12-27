@@ -119,7 +119,9 @@ the item flags; when called right after `ItemAdd` for the same id it also uses t
 is down (`held`), and presses on release over the item (default), on click (`ButtonFlags_PressOnClick`), on a double
 click (`ButtonFlags_PressOnDoubleClick`). `ButtonFlags_Repeat` presses on the click, then repeatedly after
 `InputConfig::keyRepeatDelay` at `keyRepeatRate` while held over the item, and never on the release.
-`ButtonResult::clicks` is the click count of the press that activated it.
+`ButtonResult::clicks` is the click count of the press that activated it. A button that is clipped while held
+can skip `ButtonBehavior`. If it is still clipped on release, `EndFrame` ends its press without a click.
+The UI still receives the release frame.
 
 **Status.** `ItemStatusOf(id)` / `LastItemStatus()` return `{hovered, active, focused, disabled, pressed, visible,
 rect}` as the core knows them this frame - what a theme needs to pick a state color without the widget passing
@@ -148,16 +150,33 @@ bool KeyPressed(Key key, Id asker = 0, bool repeat = true) const;   // false whe
 bool KeyDown(Key key, Id asker = 0) const;
 ```
 
-A claim made during frame N is seen by every query after it in frame N and by all of frame N+1. Ownership has a
-fixed precedence, so the order in which widgets are submitted does not decide it and two claimants never both see a
-key: the keyboard's owner (`ClaimKeyboard`, the editor that edits) outranks per-key claims; within a frame the first
-claim of a key wins; last frame's owner keeps the key while it renews its claim (a newcomer gets it the frame after
-the owner stops claiming). A multiline editor claims Tab and keeps it; a dialog claims Enter and
-Escape before its buttons ask for them; a popup's Escape is only used when nobody claimed it.
+A claim lasts through the next frame. Among claims of the same kind, last frame's owner has priority while it
+renews the claim. With no previous owner the first claim wins. An unclaimed key can be read by any widget.
+
+**Declare first, then query.** A whole-keyboard claim outranks an individual key claim when both are in place
+before the first successful query. To give a multiline editor priority on the very frame it starts editing,
+let it claim the keyboard before the dialog handles its shortcuts. The two claims can come in either order.
+
+```cpp
+c.ClaimKey(Key::Enter, dialog);
+if (editing)
+    c.ClaimKeyboard(editor);
+if (editing && c.KeyPressed(Key::Enter, editor, false))
+    InsertNewline();
+if (c.KeyPressed(Key::Enter, dialog, false))
+    AcceptDialog();
+```
+
+**Claim and query immediately.** A claimant that has already received a positive `KeyPressed` or `KeyDown`
+keeps that key for the rest of the frame. It can query the key again. If the dialog has already handled Enter
+before the editor first claims the keyboard, the editor receives other keys immediately and takes Enter on the
+next frame. A failed query leaves the key available for higher-priority claims. Use `Input()` for raw key state
+when checking input independently of widget ownership.
 
 **Tab navigation runs last.** Tab / Shift+Tab are handled in `EndFrame`, after every widget had its chance to claim
 the key, over this frame's focusable items (`ItemFlags_Focusable`, not disabled) in submission order. It does nothing
-while an item is active.
+while an item is active. The first Tab uses the Shift state at the time of the press. Auto-repeat uses the
+current Shift state.
 
 **Touch: a press that may yet be a scroll.** On a phone a finger that lands on a row and moves along the list
 scrolls it; the row never presses. `ButtonBehavior` does this for a press marked as a finger's:

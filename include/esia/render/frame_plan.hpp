@@ -108,6 +108,8 @@ namespace esia::render
 
     // Texture properties the planner needs (coverage pages pick the text pipelines). False = unknown texture.
     using TextureInfoFn = std::function<bool(TextureId id, TextureInfo& out)>;
+    // Content revision of the texture being sampled, for exact backdrop reuse. 0 = the missing texture fallback.
+    using TextureVersionFn = std::function<std::uint64_t(TextureId id)>;
 
     struct ESIA_API FramePlan
     {
@@ -164,13 +166,15 @@ namespace esia::render
         bool lightShadows = false;
 
         void Build(const DrawData& dd, const TextureInfoFn& textureInfo, bool direct = false);
+        // For textures updated in place. Only queried for ops contributing to a capture's content key.
+        void Build(const DrawData& dd, const TextureInfoFn& textureInfo, bool direct, const TextureVersionFn& textureVersion);
 
     private:
         // Decides before which glass batches the backdrop is captured and over which region (see .cpp).
         void PlanCaptures();
         // RenderOp::captureKey of every capture (see .cpp).
-        void KeyCaptures();
-        std::uint64_t OpHash(std::size_t k);
+        void KeyCaptures(const TextureVersionFn& textureVersion);
+        std::uint64_t OpHash(std::size_t k, const TextureVersionFn& textureVersion);
         std::vector<std::uint64_t> opHash_;   // KeyCaptures' scratch: every op's hash, computed when first needed
 
         // Build's scratch: what each op draws, as a chain of runs of instances, indices or quads (see .cpp).

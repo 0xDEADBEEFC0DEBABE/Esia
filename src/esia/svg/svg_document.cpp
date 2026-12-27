@@ -8,7 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <unordered_map>
 
 namespace esia::svg::detail
@@ -1918,8 +1919,17 @@ namespace esia::svg
 
     Document Document::Load(const std::string& path, std::string* error)
     {
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f)
+        // The API takes UTF-8 even when the Windows process uses a legacy ANSI code page.
+        std::ifstream f;
+        try
+        {
+            f.open(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
+        }
+        catch (const std::filesystem::filesystem_error&)
+        {
+            // An unrepresentable native path is reported like any other open failure.
+        }
+        if (!f.is_open())
         {
             if (error)
                 *error = "cannot open " + path;
@@ -1927,9 +1937,14 @@ namespace esia::svg
         }
         std::string text;
         char buf[1 << 16];
-        for (std::size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0;)
-            text.append(buf, n);
-        std::fclose(f);
+        while (f.read(buf, sizeof(buf)) || f.gcount() > 0)
+            text.append(buf, (std::size_t)f.gcount());
+        if (f.bad())
+        {
+            if (error)
+                *error = "cannot read " + path;
+            return {};
+        }
         return Parse(text, error);
     }
 

@@ -792,6 +792,55 @@ ESIA_TEST(Renderer, UnchangedCapturesAreReused)
     ESIA_CHECK(NoErrors(s.dev));
 }
 
+// An upload changes the pixels under glass without changing a single draw command. Updating another texture
+// drawn outside the capture leaves it valid. Exercise every kind of textured draw, with either geometry path.
+ESIA_TEST(Renderer, StaticCapturesFollowTextureUpdates)
+{
+    for (bool direct : {false, true})
+        for (DrawCmdKind kind : {DrawCmdKind::Geometry, DrawCmdKind::Quads, DrawCmdKind::Fx})
+        {
+            Caps caps;
+            caps.baseVertex = direct;
+            Setup s(caps);
+            TextureRegistry reg;
+            const auto format = kind == DrawCmdKind::Quads ? TextureFormat::Alpha8 : TextureFormat::RGBA8;
+            const TextureId under = reg.Create({format, 2, 2});
+            const TextureId outside = reg.Create({TextureFormat::RGBA8, 1, 1});
+            DrawList dl = MakeList();
+            Painter p(dl);
+            const Rect image(10, 10, 150, 150);
+            if (kind == DrawCmdKind::Quads)
+                dl.AddCoverageQuad(under, image, Vec2(0, 0), Vec2(1, 1), 0xFFFFFFFFu);
+            else
+                p.Image(under, image, kind == DrawCmdKind::Fx ? 8.0f : 0.0f);
+            p.Image(outside, Rect(360, 10, 390, 40), 0);
+            p.Rect(Rect(30, 30, 130, 130), Style().Radius(16).Glass(Glass(10)));
+            Renderer r(s.dev);
+            RenderParams still;
+            still.targetStatic = true;
+            const DrawData dd = Data({&dl});
+            auto check = [&](bool reuse) {
+                ESIA_CHECK(r.Render(dd, &reg, s.target, still));
+                ESIA_CHECK(r.Stats().backdropCaptures == (reuse ? 0 : 1));
+                ESIA_CHECK(r.Stats().reusedCaptures == (reuse ? 1 : 0));
+            };
+            check(false);
+            check(true);
+            const std::uint8_t texel[] = {255, 0, 0, 255};
+            ESIA_CHECK(reg.Update(outside, 0, 0, 1, 1, texel));
+            check(true);
+            ESIA_CHECK(reg.Update(under, 0, 0, 1, 1, texel));
+            check(false);
+            ESIA_CHECK(reg.Update(under, 1, 1, 1, 1, texel));
+            check(false);
+            check(true);
+            reg.Destroy(under);   // the same draw now samples the fallback
+            check(false);
+            check(true);
+            ESIA_CHECK(NoErrors(s.dev));
+        }
+}
+
 // Captures share the copy and the pyramid, so the next one writes over a capture's margins - glass on glass, or glass
 // beside glass. A capture whose content stays the same is copied aside, then brought back from that copy (a few
 // copies, no pyramid pass) when something wrote over it: frame 1 takes both, frame 2 takes both again into their

@@ -54,6 +54,7 @@ namespace esia::svg
         // SVG text (UTF-8). An empty document when it is not SVG (XML that does not parse, no <svg> root): `error` says
         // why. Parts it cannot draw are left out; a path's data is drawn up to an error in it, as browsers do.
         static Document Parse(std::string_view text, std::string* error = nullptr);
+        // The file path is UTF-8 on every platform.
         static Document Load(const std::string& path, std::string* error = nullptr);
 
         bool Empty() const;

@@ -19,6 +19,8 @@ on:
       - 'tests/c_api/**'
       - 'tests/threads/**'
       - 'tests/render/**'
+      - 'tests/text/**'
+      - '.github/scripts/ctest_report.py'
       - 'tests/esia_test.cpp'
       - 'CMakePresets.json'
       - '.github/workflows/threads.yml'
@@ -74,7 +76,12 @@ jobs:
       - name: Test
         run: >
           ctest --preset linux-clang-tsan --timeout 900
+          --output-junit ctest-junit.xml
           -R "^(esia_thread_tests|esia_c_api_tests|esia_c_api_render_(vulkan|opengl|gles)|esia_text_ft_tests)$"
+
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/ctest_report.py build/linux-clang-tsan/ctest-junit.xml --suite tsan --title linux-clang-tsan
 
   asan:
     name: linux-clang-asan
@@ -103,4 +110,9 @@ jobs:
       - name: Test
         run: >
           ctest --preset linux-clang-asan --timeout 900
+          --output-junit ctest-junit.xml
           -R "^(esia_thread_tests|esia_c_api_tests|esia_c_api_render_(vulkan|opengl|gles)|esia_text_ft_tests|esia_render_tests)$"
+
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/ctest_report.py build/linux-clang-asan/ctest-junit.xml --suite asan --title linux-clang-asan

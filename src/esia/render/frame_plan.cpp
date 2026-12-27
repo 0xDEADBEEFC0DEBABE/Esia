@@ -234,6 +234,11 @@ namespace esia::render
 
     void FramePlan::Build(const DrawData& dd, const TextureInfoFn& textureInfo, bool directGeometry)
     {
+        Build(dd, textureInfo, directGeometry, {});
+    }
+
+    void FramePlan::Build(const DrawData& dd, const TextureInfoFn& textureInfo, bool directGeometry, const TextureVersionFn& textureVersion)
+    {
         ops.clear();
         instances.clear();
         vertices.clear();
@@ -728,7 +733,7 @@ namespace esia::render
         {
             PlanCaptures();
             if (keyCaptures)
-                KeyCaptures();
+                KeyCaptures(textureVersion);
         }
     }
 
@@ -843,7 +848,7 @@ namespace esia::render
     // pyramid. Each capture's key mixes its region and pyramid with every op before it that touches the region, in
     // order (their kind, state and data); when one of them reads the backdrop itself (glass, a user effect) or is a
     // glow layer, what it shows depends on more than the region: then every op before the capture is mixed in.
-    void FramePlan::KeyCaptures()
+    void FramePlan::KeyCaptures(const TextureVersionFn& textureVersion)
     {
         opHash_.assign(ops.size(), 0);
         for (std::size_t i = 0; i < ops.size(); ++i)
@@ -874,7 +879,7 @@ namespace esia::render
                 const PxRect touched = o.type == RenderOp::Callback ? o.clip : o.bounds;
                 if (!whole && !touched.Overlaps(c.captureRegion))
                     continue;
-                const std::uint64_t h = OpHash(k);
+                const std::uint64_t h = OpHash(k, textureVersion);
                 if (h == 0)
                 {
                     key = 0;
@@ -887,7 +892,7 @@ namespace esia::render
     }
 
     // An op's hash: its kind, state and data (0: it cannot be told, see RenderOp::captureKey).
-    std::uint64_t FramePlan::OpHash(std::size_t k)
+    std::uint64_t FramePlan::OpHash(std::size_t k, const TextureVersionFn& textureVersion)
     {
         if (opHash_[k] != 0)
             return opHash_[k] == 1 ? 0 : opHash_[k];
@@ -895,6 +900,8 @@ namespace esia::render
         std::uint64_t h = Mix(0x2545F4914F6CDD1Dull, (std::uint64_t)o.type);
         bool known = o.type != RenderOp::Callback;
         h = Mix(h, ((std::uint64_t)o.texture << 32) | o.effect);
+        if (o.texture && textureVersion)
+            h = Mix(h, textureVersion(o.texture));
         h = Mix(h, ((std::uint64_t)o.features << 8) | (o.quads ? 1u : 0u) | (o.coverage ? 2u : 0u) | (o.lcd ? 4u : 0u) | (o.glass ? 8u : 0u));
         h = MixRect(h, o.clip);
         h = MixBytes(h, o.fade, sizeof(o.fade));

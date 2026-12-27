@@ -328,6 +328,8 @@ namespace esia::text
                 std::vector<Motion> motion;
                 std::uint64_t frame = 0;   // of `count`
                 std::uint32_t count = 0;   // draws so far in that frame
+                std::uint32_t replayCount = 0;   // scratch for one CanReplayDraws call
+                std::uint64_t replayCheck = 0;
             };
             Draws fillDraws, outlineDraws;
         };
@@ -666,18 +668,22 @@ namespace esia::text
 
             bool CanReplayDraws(std::span<const DrawNote> notes) override
             {
-                // Each draw as RestWeight would take it now: the next record of its layout this frame (after the notes
-                // before it of the same layout), seen, where it is, at rest.
-                for (std::size_t i = 0; i < notes.size(); ++i)
+                // Walk each layout's fill and outline records in draw order, starting after this frame's actual draws.
+                // Only the scratch counts advance here. A failed check leaves RestWeight's state untouched, and the
+                // next check gets fresh counts without clearing all the layouts or rescanning earlier notes.
+                const std::uint64_t check = ++replayCheck_;
+                for (const DrawNote& n : notes)
                 {
-                    const DrawNote& n = notes[i];
                     const SerialSlot& s = bySerial_[n.layout & (kSerialSlots - 1)];
                     if (n.layout == 0 || s.serial != n.layout || !rendering_.smoothMotion || !(n.rest >= 1.0f))
                         return false;
-                    const Layout::Draws& d = n.outline ? s.layout->outlineDraws : s.layout->fillDraws;
-                    std::size_t k = d.frame == frame_ ? d.count : 0;
-                    for (std::size_t j = 0; j < i; ++j)
-                        k += notes[j].layout == n.layout && notes[j].outline == n.outline;
+                    Layout::Draws& d = n.outline ? s.layout->outlineDraws : s.layout->fillDraws;
+                    if (d.replayCheck != check)
+                    {
+                        d.replayCheck = check;
+                        d.replayCount = d.frame == frame_ ? d.count : 0;
+                    }
+                    const std::size_t k = d.replayCount++;
                     if (k >= d.motion.size())
                         return false;
                     const Layout::Motion& m = d.motion[k];
@@ -2034,14 +2040,14 @@ namespace esia::text
                         auto node = std::move(spareLayouts_.back());
                         spareLayouts_.pop_back();
                         node.key() = key;
-                        node.mapped().text.clear();
                         it = layouts_.insert(std::move(node)).position;
                     }
                     else
                         it = layouts_.try_emplace(key).first;
                 }
                 Layout& layout = it->second;
-                if (layout.text != text || std::memcmp(layout.params, params, sizeof(params)) != 0)
+                // A new or evicted node has no serial. Its storage may still match the request, even an empty string.
+                if (layout.metrics.layout == 0 || layout.text != text || std::memcmp(layout.params, params, sizeof(params)) != 0)
                 {
                     // new, or a hash collision: (re)build in place
                     layout.text.assign(text);
@@ -2052,7 +2058,13 @@ namespace esia::text
                     for (Layout::QuadSet* s : {&layout.fill, &layout.outline, &layout.moving, &layout.movingOutline})
                     {
                         s->generation = s->slotGeneration = s->classGeneration = 0;
+                        s->misses = 0;
                         s->classScore = 0;
+                    }
+                    for (Layout::Draws* d : {&layout.fillDraws, &layout.outlineDraws})
+                    {
+                        d->motion.clear();
+                        d->count = 0;
                     }
                     Forget(layout);   // (before BuildLayout, which sets its metrics)
                     {
@@ -2442,6 +2454,11 @@ namespace esia::text
                 if (ink <= maxWidth + kSlack)
                     return;
                 const float avail = maxWidth - ShapeEllipsis(primary, size);
+                if (avail < 0.0f)
+                {
+                    line.c1 = line.c0;   // keep the line box, but even the ellipsis would overrun it
+                    return;
+                }
                 std::uint32_t k = line.c0;
                 w = 0.0f;
                 while (k < line.c1 && w + clusters_[k].advance <= avail)
@@ -3215,6 +3232,7 @@ namespace esia::text
                 Layout* layout = nullptr;
             };
             std::array<SerialSlot, kSerialSlots> bySerial_{};
+            std::uint64_t replayCheck_ = 0;
             std::vector<DrawNote>* notes_ = nullptr;
             std::uint64_t drawGeneration_ = 1;
             std::uint64_t lastResets_[3] = {};

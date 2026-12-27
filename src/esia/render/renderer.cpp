@@ -34,6 +34,7 @@ namespace esia::render
         {
             rhi::Texture tex;
             TextureInfo info;
+            std::uint64_t lastUpload = 0;   // renderer frame of its creation or most recent in-place update
         };
 
         struct PipelineKey
@@ -68,6 +69,10 @@ namespace esia::render
         RenderStats stats;
 
         std::unordered_map<TextureId, DeviceTexture, IntHash> textures;
+        const TextureVersionFn textureVersion = [this](TextureId id) {
+            const auto it = textures.find(id);
+            return it != textures.end() ? it->second.lastUpload : 0;
+        };
         std::vector<TextureChange> changes;
         std::unordered_map<PipelineKey, rhi::Pipeline, PipelineKeyHash> pipelines;
         struct Effect
@@ -270,14 +275,17 @@ namespace esia::render
                     d.debugName = c.info.format == TextureFormat::Alpha8 ? "glyphs" : "image";
                     const rhi::Texture t = dev.CreateTexture(d, c.pixels.data(), 0);
                     if (t)
-                        textures[c.id] = {t, c.info};
+                        textures[c.id] = {t, c.info, frame};
                     break;
                 }
                 case TextureChange::Kind::Update:
                 {
                     auto it = textures.find(c.id);
                     if (it != textures.end())
+                    {
                         dev.UpdateTexture(it->second.tex, rhi::IRect{c.x, c.y, c.x + c.width, c.y + c.height}, c.pixels.data(), 0);
+                        it->second.lastUpload = frame;
+                    }
                     break;
                 }
                 case TextureChange::Kind::Destroy:
@@ -1443,7 +1451,7 @@ namespace esia::render
                     return false;
                 out = it->second.info;
                 return true;
-            }, caps.baseVertex);
+            }, caps.baseVertex, textureVersion);
             stats.fxInstances = plan.fxCount;
             stats.vertices = (int)plan.totalVertices;
             stats.indices = (int)plan.totalIndices;

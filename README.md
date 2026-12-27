@@ -107,6 +107,8 @@ The commands and what to install are in each system's section: [Windows](#window
   Chinese text, a grid of controls (regular and flat), ten thousand shapes, twenty glass panels - through a headless
   device of any backend and prints each frame's build, submit and GPU time (median and 99th percentile) and what it
   uploads: `esia_bench --backend d3d11 --scene all`. Compare builds by alternating their runs on one machine.
+  For text replay alone, `esia_bench --backend null --scene text-replay` times `CanReplayDraws` with 250 to 2,000
+  stationary labels and reports median and 99th-percentile CPU time in microseconds.
 
 ## Using it in your project
 
