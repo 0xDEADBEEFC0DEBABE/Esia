@@ -42,7 +42,10 @@ env:
     delta 118, 127 with frames in flight, on 0.08 - 0.12 % of the pixels) and with frames in flight one row (y 85)
     under path_lines' (max delta 217 on 0.28 %); D3D10 / D3D11 on the same WARP have none of it, nor D3D12 on NVIDIA
     or on a newer WARP
-  VULKAN_SDK_VERSION: 1.3.296.0
+  # SDK and Runtime zip digests from https://vulkan.lunarg.com/sdk/files.json?platform=windows
+  VULKAN_SDK_VERSION: 1.4.357.0
+  VULKAN_SDK_SHA256: 81f474711e9042f4cd22b31b2f7a8870db2e428b21586fb43dd80150be97310d
+  VULKAN_RT_SHA256: a14672efed15aafc7f5a16572d35cd3a3416eadf670aeee3cdf50ee32d5fbf83
   MESA_DIST_WIN_VERSION: 26.2.3          # github.com/pal1000/mesa-dist-win release
   VCPKG_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-archives
   # D3D10 / 11 / 12 on WARP (the runners have no GPU), with the debug layer when the Graphics Tools are installed
@@ -128,13 +131,15 @@ jobs:
         run: |
           $v = $env:VULKAN_SDK_VERSION
           $dir = "${{ runner.temp }}/vulkan-sdk-installer"
-          $exe = "$dir/VulkanSDK-$v-Installer.exe"
+          $exe = "$dir/vulkan_sdk.exe"
           if (-not (Test-Path $exe)) {
             New-Item -ItemType Directory -Force $dir | Out-Null
-            Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/VulkanSDK-$v-Installer.exe" -OutFile $exe
+            Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/vulkan_sdk.exe" -OutFile $exe
           }
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $env:VULKAN_SDK_SHA256) { throw "Unexpected Vulkan SDK $v digest" }
           $root = "C:/VulkanSDK/$v"
           & $exe --root $root --accept-licenses --default-answer --confirm-command install | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK installer exited with $LASTEXITCODE" }
           if (-not (Test-Path "$root/Include/vulkan/vulkan.h")) { throw "Vulkan SDK: $root/Include/vulkan/vulkan.h missing" }
           "VULKAN_SDK=$root" >> $env:GITHUB_ENV
           # the explicit layers of the SDK, whether or not the installer registered them
@@ -142,13 +147,14 @@ jobs:
           # the loader (vulkan-1.dll): the SDK installer does not install it; the runtime components of the same
           # version do, next to the executables' PATH
           if (-not (Test-Path "$env:WINDIR/System32/vulkan-1.dll")) {
-            $zip = "$dir/VulkanRT-$v-Components.zip"
+            $zip = "$dir/VulkanRT-X64-$v-Components.zip"
             if (-not (Test-Path $zip)) {
-              Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/VulkanRT-$v-Components.zip" -OutFile $zip
+              Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/VulkanRT-X64-$v-Components.zip" -OutFile $zip
             }
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:VULKAN_RT_SHA256) { throw "Unexpected Vulkan runtime $v digest" }
             7z x -y "-o${{ runner.temp }}/vulkan-rt" $zip | Out-Null
-            $loader = Get-ChildItem -Recurse "${{ runner.temp }}/vulkan-rt" -Filter vulkan-1.dll | Where-Object { $_.DirectoryName -match 'x64' } | Select-Object -First 1
-            if (-not $loader) { throw "VulkanRT-$v-Components.zip: no x64 vulkan-1.dll" }
+            $loader = Get-ChildItem -Recurse "${{ runner.temp }}/vulkan-rt" -Filter vulkan-1.dll | Where-Object { $_.Directory.Name -eq 'x64' } | Select-Object -First 1
+            if (-not $loader) { throw "VulkanRT-X64-$v-Components.zip: no x64 vulkan-1.dll" }
             $loader.DirectoryName >> $env:GITHUB_PATH
             "loader: $($loader.FullName)" | Tee-Object logs/vulkan-sdk.txt
           } else {

@@ -78,7 +78,7 @@ run `ctest` with:
 * FreeType + HarfBuzz from the runner's vcpkg (`x64-windows`) through vcpkg's toolchain file, which chain-loads the
   preset's (`VCPKG_CHAINLOAD_TOOLCHAIN_FILE`); a plain `CMAKE_PREFIX_PATH` does not work with vcpkg's harfbuzz config.
 
-The job also installs what Vulkan needs - the LunarG SDK (headers, validation layer), the loader from the VulkanRT
+The job also installs what Vulkan needs - the LunarG SDK 1.4.357.0 (headers, validation layer), the loader from the VulkanRT
 components of the same version, and mesa-dist-win's lavapipe registered under
 `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` (the job runs elevated, and an elevated process's loader ignores
 `VK_DRIVER_FILES`) - but see below.
@@ -339,7 +339,9 @@ the Diagnostics step's log).
   installed, push the shader change to a branch named `shaders/<anything>`: the `Shaders` workflow
   (`shaders.yml`, about a minute on Linux) regenerates the library and commits it to that branch. Take its
   `src/esia/shaders/generated` into the change, then delete the branch.
-* **Pinned versions**: `VULKAN_SDK_VERSION` and `MESA_DIST_WIN_VERSION` in `windows.yml`. Updating one changes what
-  the Windows tests run on: note the new numbers here.
+* **Pinned versions**. When changing `VULKAN_SDK_VERSION` in `windows.yml`, update `VULKAN_SDK_SHA256` and
+  `VULKAN_RT_SHA256` from the Windows SDK and Runtime zip entries in
+  [LunarG's file list](https://vulkan.lunarg.com/sdk/files.json?platform=windows). The job verifies both new
+  downloads and cached files before use. Record changes to the SDK or `MESA_DIST_WIN_VERSION` here.
 * **Runner images** move (clang, Mesa, Xcode versions). The toolchain and driver versions of each run are at the top
   of its log and in `logs/` in the artifact.
