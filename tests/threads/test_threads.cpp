@@ -692,6 +692,25 @@ ESIA_TEST(Threads, DrawQueueQueriesFollowTheCallingThread)
             queue.Commit();   // no drawing to publish
             const auto actual = queue.Paint().Text(Vec2(), t.font, Color::Black(), "Width");
             ESIA_CHECK(size == actual && ThreadBatchEpoch() == epoch);
+            queue.Discard();
+            // A pool can release the measuring worker between tasks. Its successor needs the same
+            // hinted advances both for another measurement and when drawing immediately.
+            ESIA_CHECK(queue.MeasureText(t.font, "Width") == size);
+            queue.Commit();
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                // Several releases with no intervening re-measurement can reuse a worker address.
+                for (int i = 0; i < 4; ++i)
+                {
+                    const auto generation = t.system->DrawGeneration();
+                    const auto tiles = t.system->TileGeneration();
+                    t.system->ReleaseThread();
+                    ESIA_CHECK(t.system->DrawGeneration() != generation && t.system->TileGeneration() == tiles);
+                }
+                if (pass == 0)
+                    ESIA_CHECK(queue.MeasureText(t.font, "Width") == size);
+            }
+            ESIA_CHECK(queue.Paint().Text(Vec2(), t.font, Color::Black(), "Width") == size);
             queue.Paint().SetAlpha(0.5f);
             queue.Paint().PushScale(Vec2(1, 1), 2);
             DrawQueue more[5];

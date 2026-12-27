@@ -641,7 +641,7 @@ namespace esia::text
             // ---- draws done again (DrawNote)
             void SetDrawNotes(std::vector<DrawNote>* notes) override { notes_ = notes; }
 
-            std::uint64_t DrawGeneration() override { return serial_ << 32 | (drawGeneration_ & 0xFFFFFFFFu); }
+            std::uint64_t DrawGeneration() override { return drawGeneration_; }
 
             bool ReplayDraws(std::span<const DrawNote> notes) override
             {
@@ -3216,7 +3216,9 @@ namespace esia::text
             std::array<SerialSlot, kSerialSlots> bySerial_{};
             std::uint64_t replayCheck_ = 0;
             std::vector<DrawNote>* notes_ = nullptr;
-            std::uint64_t drawGeneration_ = 1;
+            // Layout and motion state belong to one worker. Releasing it invalidates prepared
+            // measurements and replays even when its replacement reuses the same storage.
+            std::uint64_t drawGeneration_ = (NextSerial() << 32) | 1u;
             std::uint64_t lastResets_[3] = {};
             bool wholePixelPens_ = false;   // the outlines are hinted across too (vertical stems), or the advances: pens on whole pixels
             std::unordered_map<std::uint64_t, int, IntHash> hintedAdvanceCache_;   // face, glyph, 26.6 ppem -> pixels

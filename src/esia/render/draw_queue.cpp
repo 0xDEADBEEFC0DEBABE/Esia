@@ -97,16 +97,18 @@ namespace esia
         thread_local std::uint64_t tQueueFrames = 0;   // how many they began
 
         // Measurement can prepare a text frame before the first draw. It owns no DrawList or pins of
-        // a queue producer. A subsequent draw can use this frame if the queue, density and time agree.
+        // a queue producer. ReleaseThread can replace the text worker without changing the batch epoch.
         struct MeasuredFrame
         {
             std::uint64_t serial = 0, epoch = 0;
             text::RasterParams params;
+            std::uint64_t generation = 0;
 
             bool Active() const { return serial && InThreadBatch() && epoch == ThreadBatchEpoch(); }
-            bool Matches(std::uint64_t queue, const DrawQueueFrame& f) const
+            bool Matches(std::uint64_t queue, const DrawQueueFrame& f, text::TextSystem& system) const
             {
-                return serial == queue && Active() && params.pixelsPerUnit == f.pixelsPerUnit && params.time == f.time;
+                return serial == queue && Active() && params.pixelsPerUnit == f.pixelsPerUnit && params.time == f.time &&
+                       generation == system.DrawGeneration();
             }
         };
         thread_local MeasuredFrame tMeasured;
@@ -254,7 +256,7 @@ namespace esia
             {
                 if (!m.desc.text)
                     BeginThreadBatch();
-                else if (!tMeasured.Matches(m.serial, f))
+                else if (!tMeasured.Matches(m.serial, f, *m.desc.text))
                     m.desc.text->NewFrame({f.pixelsPerUnit, f.time});
                 tMeasured = {};
                 tQueueBatch = ThreadBatchEpoch();
@@ -338,11 +340,11 @@ namespace esia
                                 (ThreadBatchEpoch() == tQueueBatch && p && p->frames == tQueueFrames)))
         {
             const DrawQueueFrame f = m.Frame();
-            if (!tMeasured.Matches(m.serial, f))
+            if (!tMeasured.Matches(m.serial, f, *m.desc.text))
             {
                 const text::RasterParams params{f.pixelsPerUnit, f.time};
                 m.desc.text->NewFrame(params);
-                tMeasured = {m.serial, ThreadBatchEpoch(), params};
+                tMeasured = {m.serial, ThreadBatchEpoch(), params, m.desc.text->DrawGeneration()};
             }
         }
         // The worker cached by an open Painter may have been released between tasks on this thread.
