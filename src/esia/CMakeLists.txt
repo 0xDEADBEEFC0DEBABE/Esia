@@ -290,12 +290,29 @@ set(_esia_shader_srcs
     ${ESIA_SHADER_DIR}/esia_post.hlsl
     ${ESIA_SHADER_DIR}/esia_quad.hlsl)
 
+set(_esia_shader_formats spirv glsl330 essl300 msl dxbc_sm5 dxbc_sm4 dxil dxbc_sm3)
 if(ESIA_SHADERS_REGENERATE)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    # All generated outputs belong to this build. A clean must never remove the checked-in library.
+    set(_shader_script "${ESIA_ROOT}/tools/shaders/build_shaders.py")
+    set(_checked_in "${ESIA_SHADER_GEN}")
+    set(ESIA_SHADER_GEN "${CMAKE_CURRENT_BINARY_DIR}/generated/shaders")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_shader_script}")
+    file(GLOB _optional_blobs CONFIGURE_DEPENDS "${_checked_in}/dxbc_*/*.dxbc" "${_checked_in}/dxil/*.dxil")
+    execute_process(COMMAND "${Python3_EXECUTABLE}" "${_shader_script}" --list-outputs --reuse-from "${_checked_in}"
+                    OUTPUT_VARIABLE _blob_list OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    string(REPLACE "\n" ";" _blob_list "${_blob_list}")
+    set(_byproducts)
+    foreach(_blob IN LISTS _blob_list)
+        get_filename_component(_fmt "${_blob}" DIRECTORY)
+        list(APPEND _blobs_${_fmt} "${ESIA_SHADER_GEN}/${_blob}")
+        list(APPEND _byproducts "${ESIA_SHADER_GEN}/${_blob}")
+    endforeach()
     add_custom_command(
         OUTPUT ${ESIA_SHADER_GEN}/esia_shader_table.cpp
-        COMMAND Python3::Interpreter ${ESIA_ROOT}/tools/shaders/build_shaders.py
-        DEPENDS ${_esia_shader_srcs} ${ESIA_ROOT}/tools/shaders/build_shaders.py
+        BYPRODUCTS ${_byproducts}
+        COMMAND Python3::Interpreter "${_shader_script}" --out "${ESIA_SHADER_GEN}" --reuse-from "${_checked_in}"
+        DEPENDS ${_esia_shader_srcs} "${_shader_script}" ${_optional_blobs}
         COMMENT "Compiling Esia shaders (tools/shaders/build_shaders.py)"
         VERBATIM)
 endif()
@@ -304,6 +321,10 @@ set(_esia_embedded)
 function(_esia_embed out_var name)   # ARGN: sym=file pairs
     set(_out ${CMAKE_CURRENT_BINARY_DIR}/generated/esia_embed_${name}.cpp)
     set(_deps)
+    if(ESIA_SHADERS_REGENERATE AND NOT name STREQUAL "sources")
+        # Also order the embedding step after regeneration on generators that only track the primary output.
+        list(APPEND _deps "${ESIA_SHADER_GEN}/esia_shader_table.cpp")
+    endif()
     foreach(_p ${ARGN})
         string(REGEX REPLACE "^[^=]*=" "" _f "${_p}")
         list(APPEND _deps ${_f})
@@ -325,8 +346,12 @@ foreach(_f ${_esia_shader_srcs})
     list(APPEND _pairs "${_sym}=${_f}")
 endforeach()
 _esia_embed(_esia_embedded sources ${_pairs})
-foreach(_fmt spirv glsl330 essl300 msl dxbc_sm5 dxbc_sm4 dxil dxbc_sm3)
-    file(GLOB _files CONFIGURE_DEPENDS ${ESIA_SHADER_GEN}/${_fmt}/*)
+foreach(_fmt IN LISTS _esia_shader_formats)
+    if(ESIA_SHADERS_REGENERATE)
+        set(_files ${_blobs_${_fmt}})
+    else()
+        file(GLOB _files CONFIGURE_DEPENDS ${ESIA_SHADER_GEN}/${_fmt}/*)
+    endif()
     list(SORT _files)
     set(_pairs)
     foreach(_f ${_files})

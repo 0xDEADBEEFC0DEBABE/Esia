@@ -321,9 +321,20 @@ def main():
     ap.add_argument('--define', action='append', default=[], metavar='NAME=VALUE',
                     help='an extra macro for every compiler, e.g. ESIA_FX_FETCH_ALL=1 (A / B builds)')
     ap.add_argument('--out', default=OUT)
+    ap.add_argument('--reuse-from', help='existing optional formats to keep when generating into a separate build tree')
+    ap.add_argument('--list-outputs', action='store_true', help='list relative blob paths for the default CMake build')
     ap.add_argument('--check', action='store_true', help='generate into a temp dir and compare with the checked-in files')
     args = ap.parse_args()
     DEFINES.extend(args.define)
+    reuse_from = args.reuse_from or args.out
+    if args.list_outputs:
+        for fmt, _ in FORMATS:
+            for prog in range(len(PROGRAMS)):
+                for st in (0, 1):
+                    name = fmt + '/' + blob_file(fmt, prog, st)
+                    if fmt in ('spirv', 'glsl330', 'essl300', 'msl') or os.path.isfile(os.path.join(reuse_from, name)):
+                        print(name)
+        return
 
     glslang = tool('glslangValidator', args.glslang)
     spirv_cross = tool('spirv-cross', args.spirv_cross)
@@ -367,7 +378,7 @@ def main():
         # Finish every format in the private directory before touching the output.
         for fmt, storage in FORMATS:
             if not produced[fmt]:
-                produced[fmt] = read_existing(fmt, args.out)
+                produced[fmt] = read_existing(fmt, reuse_from)
             if produced[fmt]:
                 write_files(fmt, produced[fmt], staging_dir)
         write_table(produced, staging_dir)

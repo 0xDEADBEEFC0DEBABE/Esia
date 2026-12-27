@@ -16,14 +16,20 @@ gap. Each required test must be present and run, including both conformance mode
 An additional `--require` takes one exact CTest name and can be repeated. Use `--suite` in place of the old
 grouped regular expressions. The current workflows require CTest itself to succeed.
 
-Both Windows presets build with `ESIA_DOTNET_TESTS=ON` and require `esia_csharp_check`, which compares the
-C and C# drawing results. The Linux workflow runs the report tests, also runnable locally with
+Both Windows presets build with `ESIA_DOTNET_TESTS=ON` and require `esia_csharp_check` for C/C# drawing parity
+and `esia_csharp_handle_check` for WinForms handle recreation. The latter uses two successive hidden HWNDs,
+renders to each, and checks disposal of the corresponding native objects. Win32Surface honors the same
+`ESIA_D3D_DRIVER=warp` setting as the headless tests. The Linux workflow runs the report tests, also runnable locally with
 `python3 -B .github/scripts/test_ctest_report.py`.
 
 Both shader jobs run `python3 -B tools/shaders/test_build_shaders.py -v` before invoking the compiler tools.
 The generator stages its outputs under a private temporary directory. `--check` only reads the reference
 files. Normal generation replaces individual shader files and writes the table last. If a shader is retired,
 remove its obsolete blobs explicitly when updating the library.
+
+The Linux shader job also runs `python3 -B tools/shaders/test_incremental.py`. It builds a temporary copy with
+`ESIA_SHADERS_REGENERATE=ON`, edits the UI pixel shader, then builds once. The embedded SPIR-V, GLSL, ESSL and
+MSL arrays must all contain the new bytes, and the checked-in outputs must remain unchanged.
 
 * [1. Jobs](#1-jobs)
 * [2. What CI proves and what it does not](#2-what-ci-proves-and-what-it-does-not)

@@ -347,6 +347,9 @@ signed with a debug key by `tools/android/package.py`. Without the SDK's build-t
 
 ## Changing the shaders
 
+For local edits, `-DESIA_SHADERS_REGENERATE=ON` generates the library in the build tree and embeds it in
+the same build. It leaves the checked-in library alone. Use the generator below to update the repository.
+
 `src/esia/shaders/generated` (SPIR-V, GLSL, ESSL, MSL) is generated from the HLSL in `src/esia/shaders` by
 `tools/shaders/build_shaders.py`, with the glslang and SPIRV-Cross of Ubuntu 24.04 (CI checks the files byte for byte).
 Without those packages, push the shader change to a branch named `shaders/<anything>`: the `Shaders` workflow
