@@ -40,6 +40,27 @@ ESIA_TEST(Input, CancelButtonPreservesOtherInput)
     ESIA_CHECK(in.MouseReleased(right) && !in.MouseCanceled(right));   // a late cancel cannot undo a real release
 }
 
+ESIA_TEST(Input, TouchCancellationPreservesKeyboardAndComposition)
+{
+    for (bool twoFingers : {false, true})
+    {
+        InputState in;
+        Frame(in, 1, {InputEvent::KeyEvent(Key::LeftShift, true, Mod_Shift), InputEvent::Composition("active", 3),
+                      InputEvent::MouseMove({5, 8}), InputEvent::Button(MouseButton::Left, true, true)});
+        std::vector<InputEvent> events{InputEvent::CancelButton(MouseButton::Left),
+                                       twoFingers ? InputEvent::MouseMove({20, 30}) : InputEvent::MouseLeave()};
+        if (twoFingers)
+            events.push_back(InputEvent::Wheel(0, -1));
+        in.NewFrame(1.01, events);
+        ESIA_CHECK(in.MouseCanceled(MouseButton::Left) && !in.MouseDown(MouseButton::Left));
+        ESIA_CHECK(in.KeyDown(Key::LeftShift) && !in.KeyReleased(Key::LeftShift));
+        in.NewFrame(1.02, events);
+        ESIA_CHECK(events.empty() && in.Focused() && in.Mods() == Mod_Shift && in.Composition() == "active");
+        ESIA_CHECK(in.KeyDown(Key::LeftShift) && !in.KeyReleased(Key::LeftShift));
+        ESIA_CHECK(twoFingers ? (in.MousePos() == Vec2(20, 30) && in.Wheel().y == -1) : !in.MouseValid());
+    }
+}
+
 ESIA_TEST(Input, CanceledPressAndNewClickBetweenFrames)
 {
     InputState in;

@@ -30,6 +30,7 @@ namespace esia::platform::win32
 
         std::mutex contextMutex;             // held while queueing: SetContext(nullptr) waits for the window thread
         Context* context = nullptr;
+        Vec2 lastMousePos{kNoMousePos, kNoMousePos};   // last position delivered to this context
 
         mutable std::mutex frameMutex;       // written by the window thread, read by Frame()
         FrameInfo frame;
@@ -45,7 +46,6 @@ namespace esia::platform::win32
         std::uint32_t buttonsDown = 0;       // bit per MouseButton pressed in the window
         bool capturedMouse = false;          // SetCapture was ours
         bool trackingLeave = false, mouseInside = false;
-        Vec2 lastMousePos{kNoMousePos, kNoMousePos};
         std::bitset<(std::size_t)Key::Count> keysDown;
         wchar_t highSurrogate = 0;
         bool composing = false;
@@ -65,6 +65,7 @@ namespace esia::platform::win32
 
         // input
         void OnMouseMove(LPARAM lparam);
+        void OnWheel(HWND w, UINT msg, WPARAM wparam, LPARAM lparam);
         void OnMouseButton(HWND w, MouseButton b, bool down, LPARAM lparam);
         void ReleaseOwnCapture(HWND w);
         void CancelButtons();

@@ -436,6 +436,51 @@ ESIA_TEST(Win32Platform, NoContextNoInput)
     ESIA_CHECK(!f.Frame().MouseValid());
 }
 
+ESIA_TEST(Win32Platform, LateContextGetsFocusAndFirstClick)
+{
+    Fixture f;
+    const LPARAM pos = MAKELPARAM(35, 35);
+    f.platform.SetContext(nullptr);
+    f.Send(WM_KILLFOCUS);
+    f.Send(WM_MOUSEMOVE, 0, pos);
+    f.platform.SetContext(&f.ctx);
+    f.ButtonFrame();
+    ESIA_CHECK(!f.ctx.Input().Focused() && !f.ctx.Input().MouseValid());
+    f.Send(WM_SETFOCUS);
+    f.Send(WM_LBUTTONDOWN, MK_LBUTTON, pos);
+    ESIA_CHECK(f.ButtonFrame().held && f.ctx.Input().MouseValid());
+    f.Send(WM_LBUTTONUP, 0, pos);
+    ESIA_CHECK(f.ButtonFrame().pressed);
+
+    Context next;
+    f.platform.SetContext(&next);
+    f.Send(WM_MOUSEMOVE, 0, pos);
+    next.NewFrame(f.platform.Frame().Params(1.0));
+    ESIA_CHECK(next.Input().Focused() && next.Input().MouseValid());
+    next.EndFrame();
+    f.platform.SetContext(nullptr);
+}
+
+ESIA_TEST(Win32Platform, WheelPositionAfterFocusReturns)
+{
+    Fixture f;
+    POINT pt{35, 45};
+    ESIA_CHECK(::ClientToScreen(f.hwnd, &pt));
+    for (UINT msg : {WM_MOUSEWHEEL, WM_MOUSEHWHEEL})
+    {
+        f.Send(WM_MOUSEMOVE, 0, MAKELPARAM(35, 45));
+        f.Send(WM_KILLFOCUS);
+        ESIA_CHECK(!f.Frame().MouseValid());
+        f.Send(WM_SETFOCUS);
+        f.Send(msg, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(pt.x, pt.y));
+        const InputState& input = f.Frame();
+        ESIA_CHECK(input.MouseValid() && input.Focused());
+        ESIA_CHECK_NEAR(input.MousePos().x, 35 / f.Scale(), 1e-4f);
+        ESIA_CHECK_NEAR(input.MousePos().y, 45 / f.Scale(), 1e-4f);
+        ESIA_CHECK(input.Wheel() == (msg == WM_MOUSEWHEEL ? Vec2(0, 1) : Vec2(-1, 0)));
+    }
+}
+
 ESIA_TEST(Win32Platform, AppWindowLifecycle)
 {
     pw::Platform platform;

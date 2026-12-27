@@ -153,8 +153,15 @@ namespace esia::platform::win32
     void Platform::Impl::Queue(InputEvent e)
     {
         std::lock_guard lock(contextMutex);
-        if (context)
-            context->QueueInput(std::move(e));
+        if (!context)
+            return;
+        if (e.type == InputEvent::Type::MousePos)
+        {
+            if (e.pos == lastMousePos)
+                return;
+            lastMousePos = e.pos;
+        }
+        context->QueueInput(std::move(e));
     }
 
     void Platform::Impl::Publish(int width, int height, bool minimized)
@@ -178,8 +185,12 @@ namespace esia::platform::win32
 
     void Platform::Impl::PublishFocus(bool focused)
     {
-        std::lock_guard lock(frameMutex);
+        std::scoped_lock lock(frameMutex, contextMutex);
         frame.focused = focused;
+        if (!focused)
+            lastMousePos = Vec2(kNoMousePos, kNoMousePos);
+        if (context)
+            context->QueueInput(InputEvent::FocusEvent(focused));
     }
 
     void Platform::Impl::PublishMonitor(HWND w, bool reread)
@@ -310,12 +321,22 @@ namespace esia::platform::win32
     {
         const float s = Scale();
         const Vec2 p((float)GET_X_LPARAM(lparam) / s, (float)GET_Y_LPARAM(lparam) / s);
-        if (p == lastMousePos)
-            return;
-        lastMousePos = p;
         // While captured the position may be negative (dragged past the left / top edge): an ordinary position for
         // the core, which reads only kNoMousePos (InputEvent::MouseLeave) as "no mouse".
         Queue(InputEvent::MouseMove(p));
+    }
+
+    void Platform::Impl::OnWheel(HWND w, UINT msg, WPARAM wparam, LPARAM lparam)
+    {
+        // Wheel positions are in screen pixels. A wheel can be the first message after focus returns.
+        POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        if (::ScreenToClient(w, &pt))
+        {
+            const float scale = Scale();
+            Queue(InputEvent::MouseMove(Vec2((float)pt.x / scale, (float)pt.y / scale)));
+        }
+        const float delta = (float)GET_WHEEL_DELTA_WPARAM(wparam) / (float)WHEEL_DELTA;
+        Queue(msg == WM_MOUSEWHEEL ? InputEvent::Wheel(0, delta) : InputEvent::Wheel(-delta, 0));
     }
 
     void Platform::Impl::OnMouseButton(HWND w, MouseButton b, bool down, LPARAM lparam)
@@ -379,7 +400,6 @@ namespace esia::platform::win32
         if (::PtInRect(&rc, pt) && ::WindowFromPoint(screen) == w)
             return;
         mouseInside = false;
-        lastMousePos = Vec2(kNoMousePos, kNoMousePos);
         Queue(InputEvent::MouseLeave());
     }
 
@@ -437,10 +457,8 @@ namespace esia::platform::win32
         keysDown.reset();
         buttonsDown = 0;
         highSurrogate = 0;
-        lastMousePos = Vec2(kNoMousePos, kNoMousePos);   // the core forgets the position, even if the mouse stays still
         ReleaseOwnCapture(w);
         EndComposition();
-        Queue(InputEvent::FocusEvent(false));
         PublishFocus(false);
     }
 
@@ -629,10 +647,7 @@ namespace esia::platform::win32
         m.hwnd = w;
         m.PublishClientRect(w);
         m.PublishMonitor(w, true);
-        const bool focused = ::GetFocus() == w;
-        m.PublishFocus(focused);
-        if (focused)
-            m.Queue(InputEvent::FocusEvent(true));
+        m.PublishFocus(::GetFocus() == w);
         if (m.desc.imeOnlyForTextInput)
             ::ImmAssociateContextEx(w, nullptr, 0);
         return true;
@@ -654,7 +669,6 @@ namespace esia::platform::win32
         m.monitor = nullptr;
         m.trackingLeave = m.mouseInside = m.textInput = false;
         m.caretHeight = 0;
-        m.lastMousePos = Vec2(kNoMousePos, kNoMousePos);
         m.cursor = MouseCursor::Arrow;
         m.imeRect = Rect();
         std::lock_guard lock(m.requestMutex);
@@ -706,7 +720,6 @@ namespace esia::platform::win32
             if (m.buttonsDown == 0)   // captured: moves keep coming, LeaveIfOutside runs at the release
             {
                 m.mouseInside = false;
-                m.lastMousePos = Vec2(kNoMousePos, kNoMousePos);
                 m.Queue(InputEvent::MouseLeave());
             }
             return false;
@@ -733,10 +746,8 @@ namespace esia::platform::win32
             }
             return false;
         case WM_MOUSEWHEEL:
-            m.Queue(InputEvent::Wheel(0.0f, (float)GET_WHEEL_DELTA_WPARAM(wparam) / (float)WHEEL_DELTA));
-            return false;
         case WM_MOUSEHWHEEL:   // Windows: > 0 = tilted right; esia: x > 0 scrolls toward the left, like y > 0 toward the top
-            m.Queue(InputEvent::Wheel(-(float)GET_WHEEL_DELTA_WPARAM(wparam) / (float)WHEEL_DELTA, 0.0f));
+            m.OnWheel(w, msg, wparam, lparam);
             return false;
         case WM_SETCURSOR:
             if (LOWORD(lparam) == HTCLIENT && m.OwnsCursor())
@@ -758,7 +769,6 @@ namespace esia::platform::win32
             m.OnChar((wchar_t)wparam);
             return false;
         case WM_SETFOCUS:
-            m.Queue(InputEvent::FocusEvent(true));
             m.PublishFocus(true);
             return false;
         case WM_KILLFOCUS:
@@ -831,7 +841,6 @@ namespace esia::platform::win32
             }
             m.PublishClientRect(w);   // the size and the scale change together, even without a WM_SIZE
             m.PublishMonitor(w, false);
-            m.lastMousePos = Vec2(kNoMousePos, kNoMousePos);
             m.PlaceIme(w);
             return m.owned;
         }
@@ -873,8 +882,13 @@ namespace esia::platform::win32
 
     void Platform::SetContext(Context* ctx)
     {
-        std::lock_guard lock(impl_->contextMutex);
+        std::scoped_lock lock(impl_->contextMutex, impl_->frameMutex);
+        if (impl_->context == ctx)
+            return;
         impl_->context = ctx;
+        impl_->lastMousePos = Vec2(kNoMousePos, kNoMousePos);
+        if (ctx && impl_->hwnd.load())
+            ctx->QueueInput(InputEvent::FocusEvent(impl_->frame.focused));
     }
 
     FrameInfo Platform::Frame() const
