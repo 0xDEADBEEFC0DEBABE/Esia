@@ -93,8 +93,13 @@ namespace glass
             {
                 WaitIdle();
                 ReleaseTargets();
-                if (swap_.Resize(width, height))
-                    CreateTargets();
+                if (!esia::rhi::d3d12::ReleaseDeferredAfterIdle(*esia_))
+                    return;
+                swap_.Resize(width, height);
+                // On a rejected resize the original buffers are still available. Reacquire them
+                // as well, so a transient host error cannot leave every subsequent frame without a target.
+                if (!CreateTargets())
+                    ReleaseTargets();
             }
 
             bool BeginFrame() override

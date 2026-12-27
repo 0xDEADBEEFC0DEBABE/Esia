@@ -232,6 +232,7 @@ namespace
 ESIA_TEST(CApi, Library)
 {
     ESIA_CHECK(esia_api_version() == (uint32_t)ESIA_API_VERSION);
+    ESIA_CHECK(!esia_d3d12_release_deferred_after_idle(nullptr));
     ESIA_CHECK(std::strlen(esia_version_string()) > 0);
     bool null = false;
     for (int32_t i = 0; esia_backend_name(i); ++i)
@@ -349,6 +350,7 @@ ESIA_TEST(CApi, RendersAsCpp)
             std::printf("  %s: skipped (%s)\n", name, esia_last_error());
             continue;
         }
+        ESIA_CHECK((esia_d3d12_release_deferred_after_idle(cDevice) != 0) == (std::strcmp(name, "d3d12") == 0));
         const rhi::BackendInfo* info = rhi::FindBackend(name);
         rhi::HeadlessDesc chd;
         chd.width = 320;

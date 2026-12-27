@@ -70,7 +70,7 @@ extern "C" {
 /* The C API's version: a new function or struct field raises the minor part, a change that breaks callers the major
  * part. esia_api_version() is the library's. */
 #define ESIA_API_VERSION_MAJOR 1
-#define ESIA_API_VERSION_MINOR 1   /* 1.1: the draw queue */
+#define ESIA_API_VERSION_MINOR 2   /* 1.2: D3D12 deferred release after idle */
 #define ESIA_API_VERSION ((ESIA_API_VERSION_MAJOR << 16) | ESIA_API_VERSION_MINOR)
 
 typedef int32_t esia_bool;
@@ -496,6 +496,9 @@ ESIA_C_API esia_target esia_d3d11_wrap_render_target(esia_device* device, void* 
  * whenever no frame records */
 ESIA_C_API esia_target esia_d3d12_wrap_render_target(esia_device* device, void* resource, uint64_t rtv_descriptor, uint32_t dxgi_format,
                                                      uint32_t state);
+/* After the host has waited for GPU completion and destroyed its wrapped targets, release deferred references
+ * before resizing. Does not wait. The host guarantees completion for any command lists submitted without fences. */
+ESIA_C_API esia_bool esia_d3d12_release_deferred_after_idle(esia_device* device);
 /* fbo 0 = the default framebuffer; color_texture: the GL texture attached to it, if any (glass then reads it directly) */
 ESIA_C_API esia_target esia_opengl_wrap_framebuffer(esia_device* device, uint32_t fbo, int32_t width, int32_t height, int32_t format,
                                                     uint32_t color_texture, int32_t samples);

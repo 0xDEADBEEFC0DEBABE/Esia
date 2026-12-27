@@ -145,6 +145,12 @@ A wrapped host target holds a reference to the host's object: `esia_device_destr
 or releases it (`IDXGISwapChain::ResizeBuffers`). Wrapping the same object again returns the same target. The
 backends' own documents say more: `src/esia/rhi/<name>/include/esia/rhi/<name>.hpp`.
 
+On D3D12, wait for GPU completion before destroying swap-chain targets. Completed fenced frames release
+the references when the targets are destroyed. For unfenced host lists or targets destroyed earlier, call
+`esia_d3d12_release_deferred_after_idle(device)` (C API 1.2, C# `Device.ReleaseD3D12DeferredAfterIdle()`)
+before resizing. The call does not wait and rejects open frames and incomplete fences. The caller must
+ensure that all unfenced work has finished.
+
 ## C#
 
 ```xml

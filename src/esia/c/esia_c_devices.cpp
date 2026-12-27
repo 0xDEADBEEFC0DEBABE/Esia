@@ -373,6 +373,25 @@ ESIA_C_API esia_target esia_d3d12_wrap_render_target(esia_device* device, void* 
 #endif
 }
 
+ESIA_C_API esia_bool esia_d3d12_release_deferred_after_idle(esia_device* device)
+{
+#if ESIA_C_HAS_D3D12
+    ESIA_C_GUARD_BEGIN
+    if (!device || device->backend != "d3d12")
+        SetError("esia_d3d12_release_deferred_after_idle: no Direct3D 12 device");
+    else if (rhi::d3d12::ReleaseDeferredAfterIdle(*device->device))
+        return ESIA_TRUE;
+    else
+        SetError("esia_d3d12_release_deferred_after_idle: frame open or fence outstanding");
+    return ESIA_FALSE;
+    ESIA_C_GUARD_END(ESIA_FALSE)
+#else
+    (void)device;
+    NotBuilt("esia_d3d12_release_deferred_after_idle");
+    return ESIA_FALSE;
+#endif
+}
+
 ESIA_C_API esia_target esia_opengl_wrap_framebuffer(esia_device* device, uint32_t fbo, int32_t width, int32_t height, int32_t format,
                                                     uint32_t color_texture, int32_t samples)
 {
