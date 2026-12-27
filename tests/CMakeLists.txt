@@ -187,6 +187,13 @@ if(TARGET esia_c AND TARGET esia_text_ft)
                          -DFONTS=${CMAKE_CURRENT_SOURCE_DIR}/fonts -DWORK=${CMAKE_CURRENT_BINARY_DIR}/csharp
                          -P ${CMAKE_CURRENT_SOURCE_DIR}/csharp/run_csharp_check.cmake)
         set_tests_properties(esia_csharp_check PROPERTIES TIMEOUT 600)
+        if(WIN32 AND TARGET esia_rhi_d3d11 AND NOT CMAKE_CROSSCOMPILING)
+            add_test(NAME esia_csharp_handle_check
+                     COMMAND ${CMAKE_COMMAND} -DDOTNET=${ESIA_DOTNET} -DLIB_DIR=$<TARGET_FILE_DIR:esia_c>
+                             -DWORK=${CMAKE_CURRENT_BINARY_DIR}/handle-check
+                             -P ${CMAKE_CURRENT_SOURCE_DIR}/csharp/run_handle_check.cmake)
+            set_tests_properties(esia_csharp_handle_check PROPERTIES TIMEOUT 600)
+        endif()
     endif()
 endif()
 

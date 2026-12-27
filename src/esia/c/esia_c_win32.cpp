@@ -16,6 +16,7 @@
 #include <dxgi1_6.h>
 
 #include "esia/rhi/d3d11.hpp"
+#include "../rhi/directx/common/d3d_util.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -130,10 +131,11 @@ ESIA_C_API esia_win32_surface* esia_win32_surface_create(void* hwnd, const esia_
         SetError(Hr("esia_win32_surface_create: CreateDXGIFactory1", hr));
         return nullptr;
     }
-    // the adapter: by GPU preference where DXGI 1.6 has it, else the first one
+    // Honor the same explicit software-driver selection as the headless tests on GPU-less runners.
+    const bool warp = esia::rhi::d3d::UseWarpFromEnvironment();
     IDXGIAdapter1* adapter = nullptr;
     IDXGIFactory6* f6 = nullptr;
-    if (SUCCEEDED(s->factory->QueryInterface(__uuidof(IDXGIFactory6), reinterpret_cast<void**>(&f6))))
+    if (!warp && SUCCEEDED(s->factory->QueryInterface(__uuidof(IDXGIFactory6), reinterpret_cast<void**>(&f6))))
     {
         f6->EnumAdapterByGpuPreference(0, d.low_power ? DXGI_GPU_PREFERENCE_MINIMUM_POWER : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
                                        __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter));
@@ -146,12 +148,13 @@ ESIA_C_API esia_win32_surface* esia_win32_surface_create(void* hwnd, const esia_
     if (d.debug)
         flags |= D3D11_CREATE_DEVICE_DEBUG;
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    hr = D3D11CreateDevice(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, 2, D3D11_SDK_VERSION,
+    const D3D_DRIVER_TYPE driver = warp ? D3D_DRIVER_TYPE_WARP : adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+    hr = D3D11CreateDevice(adapter, driver, nullptr, flags, levels, 2, D3D11_SDK_VERSION,
                            &s->d3d, nullptr, &s->context);
     if (FAILED(hr) && d.debug)   // no Graphics Tools: without the layer
-        hr = D3D11CreateDevice(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr, flags & ~D3D11_CREATE_DEVICE_DEBUG,
+        hr = D3D11CreateDevice(adapter, driver, nullptr, flags & ~D3D11_CREATE_DEVICE_DEBUG,
                                levels, 2, D3D11_SDK_VERSION, &s->d3d, nullptr, &s->context);
-    std::string adapterName;
+    std::string adapterName = warp ? "WARP" : "";
     if (adapter)
     {
         DXGI_ADAPTER_DESC1 ad;

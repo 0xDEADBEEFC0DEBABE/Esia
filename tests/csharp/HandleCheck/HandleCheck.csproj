@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Compile the example itself with a hidden-window test entry point. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RollForward>Major</RollForward>
+    <UseWindowsForms>true</UseWindowsForms>
+    <StartupObject>HandleCheck</StartupObject>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../examples/csharp/HelloEsia/Program.cs" Link="HelloEsia.cs" />
+    <ProjectReference Include="../../../bindings/csharp/Esia.NET/Esia.NET.csproj" />
+  </ItemGroup>
+</Project>

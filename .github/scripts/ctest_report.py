@@ -50,7 +50,7 @@ def required_tests(suite):
         names.update(('esia_conformance_' + backend, 'esia_conformance_' + backend + '_frames',
                       'esia_c_api_render_' + backend, 'esia_hdr_' + backend))
     if suite == 'windows':
-        names.update(('esia_platform_win32_tests', 'esia_csharp_check', 'esia_rhi_opengl_tests'))
+        names.update(('esia_platform_win32_tests', 'esia_csharp_check', 'esia_csharp_handle_check', 'esia_rhi_opengl_tests'))
         names.update('esia_rhi_d3d' + suffix + '_tests' for suffix in ('9', '10', '11', '12', '_device', '_shader'))
     elif suite == 'linux':
         names.update(('esia_conformance_vulkan_renderpass', 'esia_conformance_vulkan_renderpass_frames',
