@@ -391,6 +391,51 @@ ESIA_TEST(SvgPaint, LinearAndRadialGradients)
     ESIA_CHECK(Px(rep, 19, 1)[0] < 20);
 }
 
+ESIA_TEST(SvgPaint, NestedViewportDrivesGradientAndClipLengths)
+{
+    // A local 16 x 16 viewport at a nonzero offset in a larger drawing. The percentages must
+    // match explicit lengths in local units, including a clip applied to the nested svg itself.
+    const auto draw = [](const std::string& end, const std::string& half) {
+        return Raster("<svg viewBox='0 0 48 32'><defs><linearGradient id='g' gradientUnits='userSpaceOnUse' x2='" + end +
+                      "'><stop offset='0' stop-color='black'/><stop offset='1' stop-color='white'/></linearGradient>"
+                      "<clipPath id='c'><rect width='16' height='" + half + "'/></clipPath></defs>"
+                      "<svg x='8' y='4' width='32' height='16' viewBox='0 0 16 16' preserveAspectRatio='none' clip-path='url(#c)'>"
+                      "<rect width='16' height='16' fill='url(#g)'/></svg></svg>", 48, 32);
+    };
+    const Image img = draw("100%", "50%");
+    ESIA_CHECK(img.pixels == draw("16", "8").pixels);
+    ESIA_CHECK(Px(img, 8, 4)[3] == 255 && Px(img, 39, 11)[3] == 255 && Px(img, 39, 12)[3] == 0);
+    ESIA_CHECK(Px(img, 8, 6)[0] < 8 && Px(img, 39, 6)[0] > 247);
+}
+
+ESIA_TEST(SvgPaint, SymbolResourcesFollowEachUseViewport)
+{
+    const std::string defs =
+        "<svg viewBox='0 0 32 12'><defs>"
+        "<linearGradient id='g' gradientUnits='userSpaceOnUse'><stop offset='0' stop-color='black'/>"
+        "<stop offset='1' stop-color='white'/></linearGradient>"
+        "<rect id='cut' width='50%' height='100%'/>"
+        "<clipPath id='c'><use href='#cut' x='25%'/></clipPath>"
+        "<clipPath id='top' clip-path='url(#c)'><rect width='100%' height='50%'/></clipPath>"
+        "<symbol id='s'><rect width='100%' height='100%' fill='url(#g)' clip-path='url(#top)'/></symbol></defs>";
+    const std::string small = "<use href='#s' width='8' height='4'/>";
+    const std::string large = "<use href='#s' width='16' height='12' x='12'/>";
+    const Image img = Raster(defs + small + large + "</svg>", 32, 12);
+    ESIA_CHECK(img.pixels == Raster(defs + large + small + "</svg>", 32, 12).pixels);
+    for (int y = 0; y < 12; ++y)
+        for (int x = 0; x < 32; ++x)
+        {
+            const bool left = x >= 2 && x < 6 && y < 2;
+            const bool right = x >= 16 && x < 24 && y < 6;
+            ESIA_CHECK(Px(img, x, y)[3] == (left || right ? 255 : 0));
+            if (left || right)
+            {
+                const float t = ((float)(left ? x : x - 12) + 0.5f) / (left ? 8.0f : 16.0f);
+                ESIA_CHECK(std::abs((int)Px(img, x, y)[0] - (int)std::lround(t * 255)) <= 1);
+            }
+        }
+}
+
 ESIA_TEST(SvgPaint, GroupOpacityIsALayer)
 {
     // two opaque squares overlapping in a group at 50%: the overlap is 50% too, not 75%

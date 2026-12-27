@@ -70,7 +70,7 @@ namespace Esia
     public enum TextFlags : uint
     {
         None = 0,
-        Ellipsis = 1,     // trim with "..." when wider than the wrap width (one line)
+        Ellipsis = 1,     // one line, with an ellipsis at the first hard break or width limit if it fits
         AlignCenter = 2,  // alignment of wrapped lines
         AlignRight = 4,
         PixelSnap = 8,    // the origin on the nearest pixel: labels that move every frame reuse their glyphs

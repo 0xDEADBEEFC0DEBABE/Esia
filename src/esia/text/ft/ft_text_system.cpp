@@ -2093,8 +2093,8 @@ namespace esia::text
                 // one line box for every line, from the requested font (WGT's uniform line spacing)
                 const float lineHeight = (pf.ascent + pf.descent + pf.gap) * k;
                 const float baseline = (pf.ascent + pf.gap * 0.5f) * k;
-                const bool ellipsis = (flags & TextFlags_Ellipsis) != 0 && wrapWidth > 0.0f;
-                const float maxWidth = wrapWidth > 0.0f && !ellipsis ? wrapWidth : std::numeric_limits<float>::infinity();
+                const bool ellipsis = (flags & TextFlags_Ellipsis) != 0;
+                const float maxWidth = wrapWidth > 0.0f ? wrapWidth : std::numeric_limits<float>::infinity();
 
                 lineInfo_.clear();
                 for (std::size_t p = 0;;)
@@ -2116,7 +2116,21 @@ namespace esia::text
                         }
                         ++q;
                     }
-                    LayoutParagraph(primary, font.size, text.substr(p, q - p), maxWidth, ellipsis ? wrapWidth : 0.0f, lineHeight, baseline, layout);
+                    const std::string_view para = text.substr(p, q - p);
+                    Itemize(primary, para);
+                    Shape(para, font.size, runs_, glyphs_);
+                    BuildClusters(para);
+                    if (ellipsis)
+                    {
+                        // A hard break truncates even a short title. Never lay out the hidden paragraphs.
+                        Line line{0, (std::uint32_t)clusters_.size(), false};
+                        Trim(line, maxWidth, primary, font.size, next != std::string_view::npos);
+                        PlaceLine(line, baseline, layout);
+                        break;
+                    }
+                    BreakLines(maxWidth);
+                    for (const Line& line : lines_)
+                        PlaceLine(line, baseline + lineHeight * (float)lineInfo_.size(), layout);
                     if (next == std::string_view::npos)
                         break;
                     p = next;
@@ -2144,21 +2158,6 @@ namespace esia::text
                 layout.metrics.lines = (int)lineInfo_.size();
                 layout.bitmapGlyphs = std::any_of(layout.glyphs.begin(), layout.glyphs.end(),
                                                   [this](const PlacedGlyph& g) { return g.glyph != kNoGlyph && faces_[g.face]->bitmap; });
-            }
-
-            void LayoutParagraph(std::uint16_t primary, float size, std::string_view para, float maxWidth, float trimWidth, float lineHeight,
-                                 float baseline, Layout& layout)
-            {
-                Itemize(primary, para);
-                Shape(para, size, runs_, glyphs_);
-                BuildClusters(para);
-                BreakLines(maxWidth);
-                for (Line& line : lines_)
-                {
-                    if (trimWidth > 0.0f)
-                        Trim(line, trimWidth, primary, size);
-                    PlaceLine(line, baseline + lineHeight * (float)lineInfo_.size(), layout);
-                }
             }
 
             // Code points with a font and a script each, then runs of one font and one script.
@@ -2421,8 +2420,8 @@ namespace esia::text
                 return advance;
             }
 
-            // Cuts a line wider than `maxWidth` so that it fits with an ellipsis after it (spaces before it go).
-            void Trim(Line& line, float maxWidth, std::uint16_t primary, float size)
+            // Fit the first line and its ellipsis within maxWidth, dropping spaces before the dots.
+            void Trim(Line& line, float maxWidth, std::uint16_t primary, float size, bool hardBreak)
             {
                 float w = 0.0f, ink = 0.0f;
                 for (std::uint32_t c = line.c0; c < line.c1; ++c)
@@ -2434,7 +2433,7 @@ namespace esia::text
                 // a box exactly as wide as the measured text arrives through a rectangle ((x + w) - x): float rounding
                 // can take a fraction of a pixel off, which must not cost the text its last letters
                 constexpr float kSlack = 1.0f / 64.0f;
-                if (ink <= maxWidth + kSlack)
+                if (!hardBreak && ink <= maxWidth + kSlack)
                     return;
                 const float avail = maxWidth - ShapeEllipsis(primary, size);
                 if (avail < -kSlack)
@@ -2444,7 +2443,7 @@ namespace esia::text
                 }
                 std::uint32_t k = line.c0;
                 w = 0.0f;
-                while (k < line.c1 && w + clusters_[k].advance <= avail)
+                while (k < line.c1 && w + clusters_[k].advance <= avail + kSlack)
                     w += clusters_[k++].advance;
                 while (k > line.c0 && clusters_[k - 1].space)
                     --k;

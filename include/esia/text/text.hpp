@@ -50,7 +50,7 @@ namespace esia::text
     enum TextFlags_ : std::uint32_t
     {
         TextFlags_None = 0,
-        TextFlags_Ellipsis = 1u << 0,      // trim with "…" when wider than the wrap width (single line)
+        TextFlags_Ellipsis = 1u << 0,      // one line, with "…" at the first hard break or width limit if it fits
         TextFlags_AlignCenter = 1u << 1,   // paragraph alignment of wrapped lines
         TextFlags_AlignRight = 1u << 2,
         // The text's origin on the pixel grid (the nearest pixel): a text drawn at a new place every frame (a label that

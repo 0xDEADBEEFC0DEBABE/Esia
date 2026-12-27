@@ -260,6 +260,34 @@ ESIA_TEST(FreeType, EllipsisNeedsRoomForTheDots)
     }
 }
 
+ESIA_TEST(FreeType, EllipsisStopsAtFirstHardBreak)
+{
+    Fixture f;
+    const text::FontRef fr{f.droid, 16.0f};
+    const auto dots = f.ts->Measure(fr, "\xE2\x80\xA6");
+    const float width = f.ts->Measure(fr, "one").size.x + dots.size.x;
+    for (const char* br : {"\n", "\r", "\r\n", "\xE2\x80\xA8", "\xE2\x80\xA9"})
+    {
+        const std::string label = std::string("one") + br + "two";
+        ESIA_CHECK(f.ts->Measure(fr, label, 96).lines == 2);   // ordinary paragraphs still break
+        for (float limit : {0.0f, 96.0f, width, dots.size.x, 1.0f})
+        {
+            const auto m = f.ts->Measure(fr, label, limit, text::TextFlags_Ellipsis);
+            ESIA_CHECK(m.lines == 1 && m.size.y == dots.size.y);
+            const bool empty = limit == 1.0f;
+            ESIA_CHECK_NEAR(m.size.x, empty ? 0.0f : limit == dots.size.x ? dots.size.x : width, 1e-4f);
+            DrawList dl = NewList();
+            ESIA_CHECK(f.ts->Draw(dl, fr, Vec2(), Color::Black(), label, limit, text::TextFlags_Ellipsis) == m.size);
+            const auto quads = Quads(dl);
+            ESIA_CHECK(quads.size() == (empty ? 0u : limit == dots.size.x ? 1u : 4u));
+            for (const Quad& q : quads)
+                ESIA_CHECK(q.r.max.y <= m.size.y);
+        }
+    }
+    ESIA_CHECK(f.ts->Measure(fr, "\ntext", 96, text::TextFlags_Ellipsis).size == dots.size);
+    ESIA_CHECK_NEAR(f.ts->Measure(fr, "one  \r\n", 96, text::TextFlags_Ellipsis).size.x, width, 1e-4f);
+}
+
 ESIA_TEST(FreeType, AlignsLinesInTheColumn)
 {
     Fixture f;
