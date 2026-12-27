@@ -276,13 +276,12 @@ namespace esia
                 p->burstStart = now;
             }
         }
-        else if (m.desc.text && p->painter->Env().text != m.desc.text->ThreadSystem())
+        else if (m.desc.text)
         {
-            // the thread let its text state go since the batch began (TextSystem::ReleaseThread: a pool between two
-            // tasks): a Painter over its new one - never one over the state that went
-            PainterEnv env = p->painter->Env();   // (a copy: emplace ends the Painter it belongs to first)
-            env.text = m.desc.text;
-            p->painter.emplace(p->lists[p->write], env);
+            // ReleaseThread can replace the worker between tasks, even at the same address.
+            // Only the worker and its tile cache change. The painter's stacks belong to this list.
+            p->painter->env_.text = m.desc.text->ThreadSystem();
+            p->painter->tileGeneration_ = 0;
         }
         return *p;
     }

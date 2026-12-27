@@ -1,6 +1,7 @@
 // Painter: the fx::Instance encoding (it must stay WGT's: the shaders read it), culling, masks, scale, glow
 // containment, geometry primitives, layers and fades.
 #include "esia/core/cpu.hpp"
+#include "esia/render/draw_queue.hpp"
 #include "esia/render/painter.hpp"
 #include "esia/text/glyph_atlas.hpp"
 #include "esia_test.hpp"
@@ -26,6 +27,8 @@ namespace
     // Text stand-in: every character is a 6 x 10 quad on texture 42 (an instanced quad, as glyphs are).
     struct FakeText final : text::TextSystem
     {
+        text::TextSystem* worker = this;
+        text::TextSystem* ThreadSystem() override { return worker; }
         float lastScale = 0.0f;
         Vec2 lastPos;
         // the outlines asked for, and what was drawn after them (DrawOutline / DrawGlyphOutline, then Draw / DrawGlyph)
@@ -106,6 +109,24 @@ namespace
         dl.Reset(Rect(0, 0, 400, 300));
         return dl;
     }
+}
+
+ESIA_TEST(Painter, ReplacingQueueTextWorkerKeepsOpenScaleAndAlpha)
+{
+    FakeText owner, replacement;
+    DrawQueue queue({&owner});
+    queue.Commit();
+    queue.Paint().SetAlpha(0.5f);
+    queue.Paint().PushScale({}, 2.0f);
+    queue.Paint().FillRect(Rect(1, 2, 4, 8), Color::Black());
+    owner.worker = &replacement;   // force a different worker address even if an allocator would reuse it
+    Painter& next = queue.Paint();
+    ESIA_CHECK(next.Env().text == &replacement);
+    ESIA_CHECK(next.Alpha() == 0.5f);
+    ESIA_CHECK(next.Scaled({3, 4}) == Vec2(6, 8));
+    if (next.ScaleFactor() == 2.0f)
+        next.PopScale();
+    queue.Commit();
 }
 
 ESIA_TEST(Painter, RoundRectEncoding)
