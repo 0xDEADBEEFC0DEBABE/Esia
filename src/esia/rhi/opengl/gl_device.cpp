@@ -100,6 +100,13 @@ namespace esia::rhi::opengl
             error = "OpenGL indexed draw buffer state functions unavailable";
             return false;
         }
+        const char* viewportSuffix = desc_.es ? (has("GL_OES_viewport_array") ? "OES" : has("GL_NV_viewport_array") ? "NV" : nullptr)
+                                              : ((extra && v >= 41) || has("GL_ARB_viewport_array") ? "" : nullptr);
+        if (viewportSuffix && !gl_.LoadViewportState(viewportSuffix))
+        {
+            error = "OpenGL viewport array functions unavailable";
+            return false;
+        }
         hasSampleMask_ = !desc_.es || (extra && v >= 31);
         hasFixedRestart_ = desc_.es || (extra && v >= 43) || has("GL_ARB_ES3_compatibility");
 
@@ -363,8 +370,18 @@ namespace esia::rhi::opengl
             g.GetInteger64i_v(GL_UNIFORM_BUFFER_START, i, &s.uboStart[i]);
             g.GetInteger64i_v(GL_UNIFORM_BUFFER_SIZE, i, &s.uboSize[i]);
         }
-        g.GetIntegerv(GL_VIEWPORT, s.viewport);
-        g.GetIntegerv(GL_SCISSOR_BOX, s.scissor);
+        if (g.ViewportIndexedf)
+        {
+            g.GetFloati_v(GL_VIEWPORT, 0, s.indexedViewport);
+            g.GetIntegeri_v(GL_SCISSOR_BOX, 0, s.scissor);
+            s.scissorTest = g.IsEnabledi(GL_SCISSOR_TEST, 0);
+        }
+        else
+        {
+            g.GetIntegerv(GL_VIEWPORT, s.viewport);
+            g.GetIntegerv(GL_SCISSOR_BOX, s.scissor);
+            s.scissorTest = g.IsEnabled(GL_SCISSOR_TEST);
+        }
         if (!desc_.es)
             g.GetIntegerv(GL_POLYGON_MODE, s.polygonMode);
         g.GetFloatv(GL_COLOR_CLEAR_VALUE, s.clearColor);
@@ -376,8 +393,7 @@ namespace esia::rhi::opengl
         g.GetIntegerv(GL_BLEND_EQUATION_RGB, &s.blendEqRgb);
         g.GetIntegerv(GL_BLEND_EQUATION_ALPHA, &s.blendEqAlpha);
         // Unindexed color mask, blend factor and equation getters return draw buffer zero.
-        s.blend = g.IsEnabledi ? g.IsEnabledi(GL_BLEND, 0) : g.IsEnabled(GL_BLEND);
-        s.scissorTest = g.IsEnabled(GL_SCISSOR_TEST);
+        s.blend = g.ColorMaski ? g.IsEnabledi(GL_BLEND, 0) : g.IsEnabled(GL_BLEND);
         s.depthTest = g.IsEnabled(GL_DEPTH_TEST);
         s.stencilTest = g.IsEnabled(GL_STENCIL_TEST);
         s.cullFace = g.IsEnabled(GL_CULL_FACE);
@@ -428,8 +444,11 @@ namespace esia::rhi::opengl
         g.BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)s.readFbo);
         g.BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)s.drawFbo);
         g.BindRenderbuffer(GL_RENDERBUFFER, (GLuint)s.renderbuffer);
-        g.Viewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
-        g.Scissor(s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]);
+        if (g.ViewportIndexedf)
+            g.ViewportIndexedf(0, s.indexedViewport[0], s.indexedViewport[1], s.indexedViewport[2], s.indexedViewport[3]);
+        else
+            g.Viewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
+        ScissorBox(s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]);
         if (!desc_.es)
         {
             g.PolygonMode(GL_FRONT_AND_BACK, (GLenum)s.polygonMode[0]);
@@ -441,7 +460,7 @@ namespace esia::rhi::opengl
         BlendFactors((GLenum)s.blendSrcRgb, (GLenum)s.blendDstRgb, (GLenum)s.blendSrcAlpha, (GLenum)s.blendDstAlpha);
         BlendEquation((GLenum)s.blendEqRgb, (GLenum)s.blendEqAlpha);
         BlendEnabled(s.blend);
-        enable(GL_SCISSOR_TEST, s.scissorTest);
+        ScissorEnabled(s.scissorTest);
         enable(GL_DEPTH_TEST, s.depthTest);
         enable(GL_STENCIL_TEST, s.stencilTest);
         enable(GL_CULL_FACE, s.cullFace);
@@ -554,11 +573,37 @@ namespace esia::rhi::opengl
         frameState_.savedUnits |= 1u << unit;
     }
 
+    // Only viewport zero is used by Esia. Global state setters would also change every other
+    // viewport, including during a clear, a blit or a resource operation outside a frame.
+    void GlDevice::FullViewport(int width, int height)
+    {
+        if (gl_.ViewportIndexedf)
+            gl_.ViewportIndexedf(0, 0, 0, (float)width, (float)height);
+        else
+            gl_.Viewport(0, 0, width, height);
+    }
+
+    void GlDevice::ScissorBox(int x, int y, int width, int height)
+    {
+        if (gl_.ScissorIndexed)
+            gl_.ScissorIndexed(0, x, y, width, height);
+        else
+            gl_.Scissor(x, y, width, height);
+    }
+
+    void GlDevice::ScissorEnabled(bool on)
+    {
+        if (gl_.ScissorIndexed)
+            (on ? gl_.Enablei : gl_.Disablei)(GL_SCISSOR_TEST, 0);
+        else
+            (on ? gl_.Enable : gl_.Disable)(GL_SCISSOR_TEST);
+    }
+
     void GlDevice::SetScissorTest(bool on)
     {
         if (scissorTest_ != (int)on)
         {
-            on ? gl_.Enable(GL_SCISSOR_TEST) : gl_.Disable(GL_SCISSOR_TEST);
+            ScissorEnabled(on);
             scissorTest_ = on;
         }
     }
@@ -577,7 +622,7 @@ namespace esia::rhi::opengl
     // buffers, even when the framebuffer currently bound has just one color attachment.
     void GlDevice::BlendEnabled(bool enabled)
     {
-        if (gl_.Enablei)
+        if (gl_.ColorMaski)
             (enabled ? gl_.Enablei : gl_.Disablei)(GL_BLEND, 0);
         else
             (enabled ? gl_.Enable : gl_.Disable)(GL_BLEND);
@@ -1092,9 +1137,9 @@ namespace esia::rhi::opengl
     {
         EnsureFixedState();
         BindFramebuffer(GL_FRAMEBUFFER, pass_->fbo);
-        gl_.Viewport(0, 0, pass_->desc.width, pass_->desc.height);
+        FullViewport(pass_->desc.width, pass_->desc.height);
         SetScissorTest(true);
-        gl_.Scissor(0, 0, pass_->desc.width, pass_->desc.height);
+        ScissorBox(0, 0, pass_->desc.width, pass_->desc.height);
         SetSrgbWrite(IsSrgb(pass_->desc.format));
     }
 
@@ -1126,7 +1171,7 @@ namespace esia::rhi::opengl
             return;
         if (hostTouched_)
             RestorePassState();
-        gl_.Scissor(r.x0, pass_->desc.height - r.y1, std::max(r.Width(), 0), std::max(r.Height(), 0));
+        ScissorBox(r.x0, pass_->desc.height - r.y1, std::max(r.Width(), 0), std::max(r.Height(), 0));
     }
 
     // Every call gives the slot's uniform buffer a new store with glBufferData (orphaning): the driver keeps the old
@@ -1403,9 +1448,9 @@ namespace esia::rhi::opengl
         BindFramebuffer(GL_DRAW_FRAMEBUFFER, dst.fbo);
         SetSrgbWrite(false);
         SetBlend(BlendMode::Opaque);
-        gl_.Viewport(0, 0, dst.desc.width, dst.desc.height);
+        FullViewport(dst.desc.width, dst.desc.height);
         SetScissorTest(true);
-        gl_.Scissor(dstX, dy0, r.Width(), r.Height());
+        ScissorBox(dstX, dy0, r.Width(), r.Height());
         UseProgram(copyProgram_);
         gl_.Uniform4f(copyMap_, (float)(r.x0 - dstX), (float)offsetY, 1.0f / (float)src.desc.width, (flip ? -1.0f : 1.0f) / (float)src.desc.height);
         gl_.Uniform1f(copyEncode_, srgbDecodeControl_ ? 0.0f : 1.0f);

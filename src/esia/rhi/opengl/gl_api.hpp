@@ -173,6 +173,9 @@ namespace esia::rhi::opengl
     // DrawElementsBaseVertex: GLES has it from 3.2).
 #define ESIA_GL_OPTIONAL(X)                                                                                                     \
     X(GLboolean, IsEnabledi, (GLenum cap, GLuint index))                                                                       \
+    X(void, ViewportIndexedf, (GLuint index, GLfloat x, GLfloat y, GLfloat w, GLfloat h))                                       \
+    X(void, ScissorIndexed, (GLuint index, GLint x, GLint y, GLsizei w, GLsizei h))                                            \
+    X(void, GetFloati_v, (GLenum pname, GLuint index, GLfloat* values))                                                        \
     X(void, Enablei, (GLenum cap, GLuint index))                                                                               \
     X(void, Disablei, (GLenum cap, GLuint index))                                                                              \
     X(void, ColorMaski, (GLuint index, GLboolean r, GLboolean g, GLboolean b, GLboolean a))                                  \
@@ -200,6 +203,7 @@ namespace esia::rhi::opengl
         bool Load(void* (*getProc)(const char* name), const char*& missing);
         // Null suffix for shared state only, "" for core, otherwise the extension's suffix.
         bool LoadDrawBufferState(const char* indexedSuffix, const char* blendSuffix);
+        bool LoadViewportState(const char* suffix);
         // One optional entry point by its full name ("glQueryCounterEXT"); stays null when unknown.
         template <class F>
         void LoadOptional(F& f, const char* name)

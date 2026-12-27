@@ -504,6 +504,71 @@ ESIA_TEST(GlDevice, HostStateIsRestored)
     }
 }
 
+ESIA_TEST(GlDevice, IndependentHostViewports)
+{
+    for (bool es : kApis)
+    {
+        rhi::HeadlessDevice h = Headless(es, 32, 32);
+        if (!h.device)
+            continue;
+        GlApi gl = LoadGl();
+        GLint major = 0, minor = 0;
+        gl.GetIntegerv(GL_MAJOR_VERSION, &major);
+        gl.GetIntegerv(GL_MINOR_VERSION, &minor);
+        const int version = 10 * major + minor;
+        const char* suffix = es ? (HasExtension(gl, "GL_OES_viewport_array") ? "OES" : HasExtension(gl, "GL_NV_viewport_array") ? "NV" : nullptr)
+                                : (version >= 41 || HasExtension(gl, "GL_ARB_viewport_array") ? "" : nullptr);
+        if (!suffix)
+            continue;
+        const char* indexed = !es || version >= 32 ? "" : HasExtension(gl, "GL_EXT_draw_buffers_indexed") ? "EXT" :
+                              HasExtension(gl, "GL_OES_draw_buffers_indexed") ? "OES" : nullptr;
+        const bool loaded = gl.LoadDrawBufferState(indexed, nullptr) && gl.LoadViewportState(suffix);
+        ESIA_CHECK(loaded);
+        if (!loaded)
+            continue;
+        gl.ViewportIndexedf(0, 0.5f, 1.25f, 32.0f, 31.75f);
+        gl.ViewportIndexedf(1, 8, 6, 12, 14);
+        gl.ScissorIndexed(0, 2, 4, 18, 21);
+        gl.ScissorIndexed(1, 8, 6, 12, 14);
+        gl.Disablei(GL_SCISSOR_TEST, 0);
+        gl.Enablei(GL_SCISSOR_TEST, 1);
+        GLfloat before[2][4] = {};
+        for (GLuint i = 0; i < 2; ++i)
+            gl.GetFloati_v(GL_VIEWPORT, i, before[i]);
+        auto check = [&] {
+            const GLint expected[2][4] = {{2, 4, 18, 21}, {8, 6, 12, 14}};
+            for (GLuint i = 0; i < 2; ++i)
+            {
+                GLfloat viewport[4] = {};
+                GLint scissor[4] = {};
+                gl.GetFloati_v(GL_VIEWPORT, i, viewport);
+                gl.GetIntegeri_v(GL_SCISSOR_BOX, i, scissor);
+                ESIA_CHECK(std::memcmp(viewport, before[i], sizeof(viewport)) == 0);
+                ESIA_CHECK(std::memcmp(scissor, expected[i], sizeof(scissor)) == 0);
+                ESIA_CHECK(!!gl.IsEnabledi(GL_SCISSOR_TEST, i) == (i != 0));
+            }
+            ESIA_CHECK(gl.GetError() == GL_NO_ERROR && ErrorCount(*h.device) == 0);
+        };
+        auto& dev = *h.device;
+        ESIA_CHECK(dev.BeginFrame({}));
+        dev.EndFrame();
+        check();
+        auto tex = dev.CreateTexture({4, 4});
+        ESIA_CHECK(tex);
+        dev.DestroyTexture(tex);
+        check();
+        ESIA_CHECK(dev.BeginFrame({}));
+        rhi::PassDesc pass;
+        pass.target = h.target;
+        pass.load = rhi::LoadOp::Clear;
+        dev.BeginPass(pass);
+        dev.SetScissor({1, 2, 18, 19});
+        dev.EndPass();
+        dev.EndFrame();
+        check();
+    }
+}
+
 // A host that restarts indexed primitives at vertex zero or covers no samples must still see the UI.
 ESIA_TEST(GlDevice, HostRestartAndSampleCoverage)
 {

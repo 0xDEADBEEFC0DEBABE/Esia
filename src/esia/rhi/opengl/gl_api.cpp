@@ -24,6 +24,21 @@ namespace esia::rhi::opengl
         return missing == nullptr;
     }
 
+    bool GlApi::LoadViewportState(const char* suffix)
+    {
+        LoadOptional(ViewportIndexedf, (std::string("glViewportIndexedf") + suffix).c_str());
+        LoadOptional(ScissorIndexed, (std::string("glScissorIndexed") + suffix).c_str());
+        LoadOptional(GetFloati_v, (std::string("glGetFloati_v") + suffix).c_str());
+        // Some ES contexts expose viewport arrays without independent draw buffers.
+        if (!Enablei)
+        {
+            LoadOptional(IsEnabledi, (std::string("glIsEnabledi") + suffix).c_str());
+            LoadOptional(Enablei, (std::string("glEnablei") + suffix).c_str());
+            LoadOptional(Disablei, (std::string("glDisablei") + suffix).c_str());
+        }
+        return ViewportIndexedf && ScissorIndexed && GetFloati_v && IsEnabledi && Enablei && Disablei;
+    }
+
     bool GlApi::LoadDrawBufferState(const char* indexedSuffix, const char* blendSuffix)
     {
         if (indexedSuffix)

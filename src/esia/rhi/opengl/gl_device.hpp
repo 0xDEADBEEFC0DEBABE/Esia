@@ -126,7 +126,7 @@ namespace esia::rhi::opengl
             GLint ubo[3];
             GLint64 uboStart[3], uboSize[3];
             GLint viewport[4], scissor[4], polygonMode[2];
-            GLfloat clearColor[4];
+            GLfloat indexedViewport[4], clearColor[4];
             GLboolean colorMask[4];
             GLint blendSrcRgb, blendDstRgb, blendSrcAlpha, blendDstAlpha, blendEqRgb, blendEqAlpha;
             bool blend, scissorTest, depthTest, stencilTest, cullFace, rasterizerDiscard, alphaToCoverage, multisample, srgb;
@@ -176,6 +176,9 @@ namespace esia::rhi::opengl
         void BindUnit(int unit, GLuint tex);
         void BindSampler(int unit, GLuint sampler);
         void SaveUnit(int unit);
+        void FullViewport(int width, int height);
+        void ScissorBox(int x, int y, int width, int height);
+        void ScissorEnabled(bool on);
         void SetScissorTest(bool on);
         void SetSrgbWrite(bool on);
         void SetBlend(BlendMode mode);
