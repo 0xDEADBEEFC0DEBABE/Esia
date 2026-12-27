@@ -344,18 +344,25 @@ namespace esia::platform::win32
         Queue(InputEvent::Button(b, false));
         if (buttonsDown == 0)
         {
-            if (capturedMouse && ::GetCapture() == w)
-                ::ReleaseCapture();
-            capturedMouse = false;
+            ReleaseOwnCapture(w);
             LeaveIfOutside(w);
         }
     }
 
-    void Platform::Impl::ReleaseButtons()
+    void Platform::Impl::ReleaseOwnCapture(HWND w)
+    {
+        if (!capturedMouse)
+            return;
+        capturedMouse = false;   // ReleaseCapture synchronously sends WM_CAPTURECHANGED
+        if (::GetCapture() == w)
+            ::ReleaseCapture();
+    }
+
+    void Platform::Impl::CancelButtons()
     {
         for (int i = 0; i < (int)MouseButton::Count; ++i)
             if (buttonsDown & ButtonBit((MouseButton)i))
-                Queue(InputEvent::Button((MouseButton)i, false));
+                Queue(InputEvent::CancelButton((MouseButton)i));
         buttonsDown = 0;
         capturedMouse = false;
     }
@@ -430,9 +437,8 @@ namespace esia::platform::win32
         keysDown.reset();
         buttonsDown = 0;
         highSurrogate = 0;
-        if (capturedMouse && ::GetCapture() == w)
-            ::ReleaseCapture();
-        capturedMouse = false;
+        lastMousePos = Vec2(kNoMousePos, kNoMousePos);   // the core forgets the position, even if the mouse stays still
+        ReleaseOwnCapture(w);
         EndComposition();
         Queue(InputEvent::FocusEvent(false));
         PublishFocus(false);
@@ -718,11 +724,11 @@ namespace esia::platform::win32
             m.OnMouseButton(w, GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? MouseButton::X1 : MouseButton::X2, false, lparam);
             return false;
         case WM_CAPTURECHANGED:
-            // another window took our capture mid-press (a dialog, a drag and drop): the press is over. A capture
+            // another window took our capture mid-press (a dialog, a drag and drop): cancel the press. A capture
             // the host set itself is the host's business.
             if ((HWND)lparam != w && m.capturedMouse)
             {
-                m.ReleaseButtons();
+                m.CancelButtons();
                 m.LeaveIfOutside(w);
             }
             return false;

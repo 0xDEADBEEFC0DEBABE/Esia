@@ -62,6 +62,7 @@ namespace esia
             ImeComposition,  // text = composition string (empty = composition ended), imeCursor = caret (bytes),
                              // [imeTargetBegin, imeTargetEnd) = the clause being converted (bytes; empty: none)
             Focus,           // down = the window gained focus
+            MouseCancel,     // button: abort a held press (e.g. capture lost), leaving the keyboard alone
         };
         Type type = Type::MousePos;
         Vec2 pos;
@@ -86,6 +87,7 @@ namespace esia
             e.touch = byTouch;
             return e;
         }
+        static InputEvent CancelButton(MouseButton b) { InputEvent e; e.type = Type::MouseCancel; e.button = b; return e; }
         static InputEvent Wheel(float x, float y) { InputEvent e; e.type = Type::MouseWheel; e.wheel = Vec2(x, y); return e; }
         static InputEvent KeyEvent(Key k, bool isDown, std::uint32_t m = 0) { InputEvent e; e.type = Type::Key; e.key = k; e.down = isDown; e.mods = m; return e; }
         static InputEvent TextEvent(std::string utf8) { InputEvent e; e.type = Type::Text; e.text = std::move(utf8); return e; }
@@ -132,7 +134,7 @@ namespace esia
         bool MouseDown(MouseButton b) const { return Button(b).down; }
         bool MouseClicked(MouseButton b) const { return Button(b).clicked; }
         bool MouseReleased(MouseButton b) const { return Button(b).released; }
-        // The release this frame came from focus loss, not from the user: nothing may treat it as a click.
+        // Focus loss or a canceled press (e.g. lost mouse capture). Do not count the release as a click.
         bool MouseCanceled(MouseButton b) const { return Button(b).canceled; }
         // Consecutive clicks of this press (1, 2 = double click, 3 = triple click ...), within doubleClickTime and
         // doubleClickDistance of the previous one. Kept while the button is held; 0 before the first click.
@@ -177,6 +179,7 @@ namespace esia
             double downTime = 0.0, lastClickTime = -1e9;
             Vec2 clickPos, lastClickPos;
             float maxDistSq = 0.0f;
+            void Cancel();
         };
         struct KeyState
         {

@@ -23,6 +23,38 @@ ESIA_TEST(Input, ClickAndRelease)
     ESIA_CHECK(in.MouseReleased(MouseButton::Left) && !in.MouseDown(MouseButton::Left));
 }
 
+ESIA_TEST(Input, CancelButtonPreservesOtherInput)
+{
+    const auto left = MouseButton::Left, right = MouseButton::Right;
+    InputState in;
+    Frame(in, 1.0, {InputEvent::MouseMove({8, 12}), InputEvent::Button(left, true, true), InputEvent::Button(right, true),
+                    InputEvent::KeyEvent(Key::A, true, Mod_Ctrl), InputEvent::Composition("abc", 2)});
+    Frame(in, 1.01, {InputEvent::CancelButton(left), InputEvent::CancelButton(MouseButton::Count)});
+    ESIA_CHECK(in.MouseTouch(left) && !in.MouseDown(left) && in.MouseReleased(left) && in.MouseCanceled(left));
+    ESIA_CHECK(in.MouseClickCount(left) == 0 && in.MousePos() == Vec2(8, 12));
+    ESIA_CHECK(in.MouseDown(right) && !in.MouseReleased(right) && !in.MouseCanceled(right));
+    ESIA_CHECK(in.Focused() && in.KeyDown(Key::A) && !in.KeyReleased(Key::A) && in.Mods() == Mod_Ctrl);
+    ESIA_CHECK(in.Composition() == "abc" && in.CompositionCursor() == 2);
+    Frame(in, 1.02, {InputEvent::CancelButton(left), InputEvent::Button(right, false), InputEvent::CancelButton(right)});
+    ESIA_CHECK(!in.MouseReleased(left) && !in.MouseCanceled(left));
+    ESIA_CHECK(in.MouseReleased(right) && !in.MouseCanceled(right));   // a late cancel cannot undo a real release
+}
+
+ESIA_TEST(Input, CanceledPressAndNewClickBetweenFrames)
+{
+    InputState in;
+    const auto b = MouseButton::Left;
+    std::vector<InputEvent> events = {InputEvent::MouseMove({8, 12}), InputEvent::Button(b, true), InputEvent::CancelButton(b),
+                                      InputEvent::Button(b, true), InputEvent::Button(b, false)};
+    in.NewFrame(1.0, events);
+    ESIA_CHECK(in.MouseReleased(b) && in.MouseCanceled(b) && !in.MouseDown(b) && !in.MouseClicked(b));
+    ESIA_CHECK(events.size() == 2);
+    in.NewFrame(1.01, events);
+    ESIA_CHECK(in.MouseClicked(b) && in.MouseDown(b) && !in.MouseCanceled(b) && in.MouseClickCount(b) == 1);
+    in.NewFrame(1.02, events);
+    ESIA_CHECK(events.empty() && in.MouseReleased(b) && !in.MouseCanceled(b));
+}
+
 ESIA_TEST(Input, FastClickTricklesToNextFrame)
 {
     InputState in;

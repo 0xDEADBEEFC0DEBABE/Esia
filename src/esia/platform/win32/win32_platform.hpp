@@ -66,7 +66,8 @@ namespace esia::platform::win32
         // input
         void OnMouseMove(LPARAM lparam);
         void OnMouseButton(HWND w, MouseButton b, bool down, LPARAM lparam);
-        void ReleaseButtons();
+        void ReleaseOwnCapture(HWND w);
+        void CancelButtons();
         void LeaveIfOutside(HWND w);
         void OnKey(bool down, WPARAM wparam, LPARAM lparam);
         void OnChar(wchar_t c);

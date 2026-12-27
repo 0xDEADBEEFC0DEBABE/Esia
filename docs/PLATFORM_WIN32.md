@@ -32,12 +32,12 @@ every message to `HandleMessage`: a game). One `Platform` per window.
 | --- | --- | --- |
 | `WM_MOUSEMOVE` | `MouseMove(px / scale)` | UI units = client pixels / scale, converted on the window thread with the scale of the moment; unchanged positions are not queued |
 | `WM_[LRMX]BUTTONDOWN/DBLCLK/UP` | the button's position, then `Button` | `SetCapture` on the first button down, `ReleaseCapture` after the last up; a release without a press in the window is dropped; the core detects double clicks itself. A press a touch screen made (`GetMessageExtraInfo` carries `MI_WP_SIGNATURE` with the touch bit) is marked `InputEvent::touch`: scroll areas may take its drag over |
-| `WM_CAPTURECHANGED` | `Button(up)` for held buttons | only when the lost capture was the platform's (a dialog took it); a host's own capture is the host's |
-| `WM_MOUSELEAVE` (`TrackMouseEvent`) | `MouseMove(-1, -1)` | held back while captured; after the release, the platform checks whether the cursor is outside |
+| `WM_CAPTURECHANGED` | `CancelButton` for held buttons | Only an unexpected loss of the platform's own capture cancels presses. `MouseReleased` and `MouseCanceled` are both set. Keyboard focus, held keys and composition are preserved. |
+| `WM_MOUSELEAVE` (`TrackMouseEvent`) | `MouseLeave()` | held back while captured; after the release, the platform checks whether the cursor is outside |
 | `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` | `Wheel(0, delta / 120)` / `Wheel(-delta / 120, 0)` | fractional notches (touchpads); x > 0 scrolls toward the left, like y > 0 toward the top (the core's `UpdateScroll`) |
 | `WM_(SYS)KEYDOWN/UP` | `KeyEvent(key, down, mods)` | left / right from the scan code or extended bit; mods from `GetKeyState` (the keyboard as of that message); auto-repeat dropped (the core repeats); `VK_PROCESSKEY` dropped (the IME's key) and its release too; both shifts released on one key-up |
 | `WM_CHAR` | `TextEvent(utf8)` | UTF-16 surrogate pairs joined; control characters (< 0x20, DEL) are keys, not text |
-| `WM_SETFOCUS` / `WM_KILLFOCUS` | `FocusEvent` | on focus loss the window thread also forgets its held keys / buttons, releases its capture and ends a composition |
+| `WM_SETFOCUS` / `WM_KILLFOCUS` | `FocusEvent` | Focus loss clears the last mouse position and held keys and buttons, releases capture and ends composition. The next click supplies its position even when the cursor has stayed still. |
 | `WM_IME_COMPOSITION` | `TextEvent(result)`, then `Composition(string, caret in UTF-8 bytes)` | `GCS_RESULTSTR`, `GCS_COMPSTR`, `GCS_CURSORPOS` |
 | `WM_IME_ENDCOMPOSITION` | `Composition("", 0)` | |
 | `WM_SIZE`, `WM_DPICHANGED` | `Platform::Frame()` | the UI thread builds `FrameParams` from them (below) |

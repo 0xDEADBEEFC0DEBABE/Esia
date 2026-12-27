@@ -9,6 +9,18 @@ namespace esia
     const InputState::ButtonState InputState::kUp{};
     const InputState::KeyState InputState::kKeyUp{};
 
+    void InputState::ButtonState::Cancel()
+    {
+        if (!down)
+            return;
+        // A press canceled before it was seen must not activate even a press-on-click item. The next
+        // press waits for its own frame and starts a new click sequence.
+        down = clicked = false;
+        released = canceled = changed = true;
+        clickCount = 0;
+        lastClickTime = -1e9;
+    }
+
     void InputState::NewFrame(double time, std::vector<InputEvent>& events)
     {
         // the first frame has no previous one (its time may well be 0); a clock going backwards gives 0, not < 0
@@ -75,6 +87,10 @@ namespace esia
                 b.released = true;
             return true;
         }
+        case InputEvent::Type::MouseCancel:
+            if ((std::size_t)e.button < mouse_.size())
+                mouse_[(std::size_t)e.button].Cancel();
+            return true;
         case InputEvent::Type::MouseWheel:
             wheel_ += e.wheel;
             return true;
@@ -122,17 +138,9 @@ namespace esia
             focused_ = e.down;
             if (!focused_)
             {
-                // Nothing stays stuck down when the window loses focus mid-press. The releases are canceled and the
-                // position is invalidated: a button under the last known position must not see "released while
-                // hovered" and press. (A second change of the button in this frame waits for the next one.)
+                // Cancel all presses and invalidate the last position until a new one arrives.
                 for (ButtonState& b : mouse_)
-                    if (b.down)
-                    {
-                        b.down = false;
-                        b.released = b.canceled = b.changed = true;
-                        b.clickCount = 0;
-                        b.lastClickTime = -1e9;
-                    }
+                    b.Cancel();
                 mousePos_ = Vec2(kNoMousePos, kNoMousePos);
                 for (KeyState& k : keys_)
                     if (k.down)
