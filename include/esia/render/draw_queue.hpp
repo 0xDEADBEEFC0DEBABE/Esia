@@ -88,7 +88,7 @@ namespace esia
         // Adds every thread's latest published list to dd.lists (by order). The calling thread's own batch is committed
         // first: it is drawn this frame. Lists no longer drawn are let go (their glyph pages unpinned).
         void Compose(DrawData& dd, Place place = Place::Above);
-        int Threads() const;   // threads with drawing up (diagnostics)
+        int Threads() const;   // threads whose lists the last Compose added (diagnostics)
 
         // ---- Dear ImGui's ImDrawList, on the calling thread's list: same names, arguments and colors (0xAABBGGRR; Color
         // too). `segments` is ignored: Esia's shapes are exact. Rectangles, circles and lines batch with the text.
@@ -119,7 +119,7 @@ namespace esia
         struct Producer;   // (one per drawing thread)
 
     private:
-        Producer& Me();     // the calling thread's (registered on its first call)
+        Producer* FindProducer(bool create);   // the calling thread's, registered on demand
         Producer& Mine();   // ... its batch begun
         void Done();        // an ImDrawList call ended: the automatic mode's pauses count from there
 
