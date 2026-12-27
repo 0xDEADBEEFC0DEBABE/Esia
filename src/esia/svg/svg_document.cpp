@@ -821,6 +821,7 @@ namespace esia::svg::detail
             // not inherited
             float opacity = 1.0f;
             bool display = true;
+            bool clipOverflow = false;
             std::string_view clipPath;
             Color stopColor = Color::Black();
             float stopOpacity = 1.0f;
@@ -840,6 +841,7 @@ namespace esia::svg::detail
             Style s = parent;
             s.opacity = 1.0f;
             s.display = true;
+            s.clipOverflow = false;
             s.clipPath = {};
             s.stopColor = Color::Black();
             s.stopOpacity = 1.0f;
@@ -852,7 +854,7 @@ namespace esia::svg::detail
             static constexpr std::string_view kProps[] = {"fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity",
                                                           "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray",
                                                           "stroke-dashoffset", "opacity", "color", "display", "visibility", "clip-path",
-                                                          "clip-rule", "stop-color", "stop-opacity", "shape-rendering", "paint-order"};
+                                                          "clip-rule", "stop-color", "stop-opacity", "shape-rendering", "paint-order", "overflow"};
             for (const std::string_view p : kProps)
                 if (n == p)
                     return true;
@@ -1010,6 +1012,15 @@ namespace esia::svg::detail
             }
             else if (prop == "display")
                 s.display = inherit ? parent.display : value != "none";
+            else if (prop == "overflow")
+            {
+                if (inherit)
+                    s.clipOverflow = parent.clipOverflow;
+                else if (IEq(value, "hidden") || IEq(value, "scroll") || IEq(value, "clip"))
+                    s.clipOverflow = true;
+                else if (IEq(value, "visible") || IEq(value, "auto") || IEq(value, "initial") || IEq(value, "unset"))
+                    s.clipOverflow = false;   // static images have no scrolling mechanism
+            }
             else if (prop == "visibility")
             {
                 if (inherit)
@@ -1070,6 +1081,7 @@ namespace esia::svg::detail
                 std::uint32_t layer = 0;
                 bool layered = false;
                 std::int32_t clipElement = -1;
+                std::int32_t viewportClip = -1;
                 float opacity = 1.0f;
             };
 
@@ -1111,6 +1123,7 @@ namespace esia::svg::detail
 
             void Node(std::int32_t e, const Style& parent, const Affine& ctm, const Viewport& vp);
             void Children(std::int32_t e, const Style& s, const Affine& ctm, const Viewport& vp);
+            void ViewportNode(std::int32_t e, const Style& s, const Affine& origin, float w, float h);
             void Use(std::int32_t e, const Style& s, const Affine& ctm, const Viewport& vp);
             void ShapeNode(std::int32_t e, const Style& s, const Affine& ctm, const Viewport& vp);
             std::int32_t PathOf(std::int32_t e, const Viewport& vp);
@@ -1127,6 +1140,7 @@ namespace esia::svg::detail
             std::unordered_map<ViewportKey, std::int32_t, ViewportHash> gradients_, paths_;
             std::unordered_map<ViewportKey, Style, ViewportHash> treeStyles_;
             std::vector<std::int32_t> useStack_, clipStack_;
+            std::int32_t unitRect_ = -1;
             struct Weighted
             {
                 std::string_view prop, value;
@@ -1209,6 +1223,8 @@ namespace esia::svg::detail
             s = Inherit(parent);
             decls_.clear();
             const xml::Element& el = El(e);
+            // SVG's default style clips nested viewports. Author declarations can override it.
+            s.clipOverflow = (e != 0 && el.name == "svg") || el.name == "symbol";
             for (std::uint32_t a = el.attrBegin; a < el.attrEnd; ++a)
             {
                 const xml::Attribute& at = x_.attributes[a];
@@ -1254,7 +1270,7 @@ namespace esia::svg::detail
             g.clipElement = s.clipPath.empty() ? -1 : ClipElement(s.clipPath);
             g.opacity = s.opacity;
             g.begin = t_.ops.size();
-            g.layered = s.opacity < 1.0f || g.clipElement >= 0;
+            g.layered = s.opacity < 1.0f || g.clipElement >= 0 || g.viewportClip >= 0;
             if (g.layered)
             {
                 g.layer = (std::uint32_t)t_.layers.size();
@@ -1322,8 +1338,14 @@ namespace esia::svg::detail
                     t_.ops.resize(g.begin);   // clipped away
                     return;
                 }
-                t_.layers[g.layer].clip = clip;
             }
+            if (g.viewportClip >= 0)
+            {
+                // The viewport rectangle and an explicit clip-path both apply.
+                t_.clips[(std::size_t)g.viewportClip].clip = clip;
+                clip = g.viewportClip;
+            }
+            t_.layers[g.layer].clip = clip;
             // one shape with one paint: its opacity and clip instead of a layer
             if (t_.ops.size() == g.begin + 2 && t_.ops[g.begin + 1].kind == OpKind::Shape)
             {
@@ -1350,6 +1372,40 @@ namespace esia::svg::detail
                 Node(c, s, ctm, vp);
         }
 
+        // The viewport clips in the parent's coordinate system before viewBox fitting. Its content
+        // and any author clip-path use the inner coordinate system, which can extend beyond the view.
+        void Builder::ViewportNode(std::int32_t e, const Style& s, const Affine& origin, float w, float h)
+        {
+            if (!(w > 0 && h > 0 && s.opacity > 0))
+                return;
+            Group group;
+            if (s.clipOverflow)
+            {
+                if (unitRect_ < 0)
+                {
+                    unitRect_ = (std::int32_t)t_.paths.size();
+                    PathData& rect = t_.paths.emplace_back();
+                    AddRect(rect, 0, 0, 1, 1, 0, 0);
+                    ComputeBounds(rect);
+                }
+                group.viewportClip = (std::int32_t)t_.clips.size();
+                Clip& clip = t_.clips.emplace_back();
+                clip.items.push_back({(std::uint32_t)unitRect_, origin * Affine{w, 0, 0, h, 0, 0}, false});
+            }
+            if (!OpenGroup(s, group))
+                return;
+            Rect vb;
+            Viewport inner{w, h};
+            Affine local = origin;
+            if (ParseViewBox(Attr(e, "viewBox"), vb))
+            {
+                local = origin * ViewBoxTransform(vb, ParseAspect(Attr(e, "preserveAspectRatio")), w, h);
+                inner = {vb.Width(), vb.Height()};
+            }
+            Children(e, s, local, inner);
+            CloseGroup(group, local, inner);
+        }
+
         void Builder::Node(std::int32_t e, const Style& parent, const Affine& ctm, const Viewport& vp)
         {
             const std::string_view name = El(e).name;
@@ -1371,27 +1427,17 @@ namespace esia::svg::detail
                 Use(e, s, m, vp);
                 return;
             }
-            Group g;
-            if (!OpenGroup(s, g))
-                return;
             if (name == "svg")
             {
                 // a nested viewport
                 const float x = LengthOr(Attr(e, "x"), Axis::X, vp, 0.0f), y = LengthOr(Attr(e, "y"), Axis::Y, vp, 0.0f);
                 const float w = LengthOr(Attr(e, "width"), Axis::X, vp, vp.w), h = LengthOr(Attr(e, "height"), Axis::Y, vp, vp.h);
-                Rect vb;
-                Viewport inner{w, h};
-                Affine local = Affine::Translate(x, y);
-                if (ParseViewBox(Attr(e, "viewBox"), vb))
-                {
-                    local = local * ViewBoxTransform(vb, ParseAspect(Attr(e, "preserveAspectRatio")), w, h);
-                    inner = {vb.Width(), vb.Height()};
-                }
-                if (w > 0.0f && h > 0.0f)
-                    Children(e, s, m * local, inner);
-                CloseGroup(g, m * local, inner);
+                ViewportNode(e, s, m * Affine::Translate(x, y), w, h);
                 return;
             }
+            Group g;
+            if (!OpenGroup(s, g))
+                return;
             if (name == "switch")
             {
                 // the first child it can draw
@@ -1439,19 +1485,7 @@ namespace esia::svg::detail
                     Affine local = TransformOf(Attr(target, "transform"));
                     if (tn == "svg")
                         local = local * Affine::Translate(LengthOr(Attr(target, "x"), Axis::X, vp, 0.0f), LengthOr(Attr(target, "y"), Axis::Y, vp, 0.0f));
-                    Rect vb;
-                    Viewport inner{w, h};
-                    if (ParseViewBox(Attr(target, "viewBox"), vb))
-                    {
-                        local = local * ViewBoxTransform(vb, ParseAspect(Attr(target, "preserveAspectRatio")), w, h);
-                        inner = {vb.Width(), vb.Height()};
-                    }
-                    Group inside;
-                    if (w > 0.0f && h > 0.0f && OpenGroup(ts, inside))
-                    {
-                        Children(target, ts, m * local, inner);
-                        CloseGroup(inside, m * local, inner);
-                    }
+                    ViewportNode(target, ts, m * local, w, h);
                 }
             }
             else

@@ -9,7 +9,8 @@
 // Drawn: paths and the basic shapes (rect, circle, ellipse, line, polyline, polygon); fills with the non-zero and
 // even-odd rules; strokes (width, caps, joins, miter limit, dashes); solid colors, currentColor, linear and radial
 // gradients (units, transforms, spread methods, focal points); opacity (a group's in a layer of its own); clip paths;
-// transforms, viewBox and preserveAspectRatio, nested svg, use and symbol; CSS in style attributes and in <style> sheets
+// transforms, viewBox and preserveAspectRatio, nested svg, use and symbol (viewport overflow clipping included),
+// CSS in style attributes and in <style> sheets
 // (type, class, id, descendant and child selectors).
 // Not drawn: text, images, filters, masks, markers, patterns, animation, scripts and anything outside the file.
 //

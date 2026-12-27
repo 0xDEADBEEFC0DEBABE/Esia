@@ -408,6 +408,44 @@ ESIA_TEST(SvgPaint, NestedViewportDrivesGradientAndClipLengths)
     ESIA_CHECK(Px(img, 8, 6)[0] < 8 && Px(img, 39, 6)[0] > 247);
 }
 
+ESIA_TEST(SvgPaint, NestedOverflowClipsTheViewport)
+{
+    const auto draw = [](const std::string& attributes) {
+        return Raster("<svg width='32' height='16'><style>.unclip {overflow:visible}</style>"
+                      "<clipPath id='half'><rect x='6' y='-4' width='18' height='16'/></clipPath>"
+                      "<svg x='8' y='4' width='12' height='8' " + attributes +
+                      "><rect x='-8' y='-4' width='32' height='16' fill='red'/></svg></svg>", 32, 16);
+    };
+    const Image clipped = draw("");
+    const Image visible = draw("overflow='visible'");
+    const Image half = draw("opacity='0.5' clip-path='url(#half)'");
+    ESIA_CHECK(clipped.pixels == draw("overflow='hidden'").pixels);
+    ESIA_CHECK(clipped.pixels == draw("style='overflow:scroll'").pixels);
+    ESIA_CHECK(visible.pixels == draw("class='unclip'").pixels);
+    ESIA_CHECK(visible.pixels == draw("overflow='auto'").pixels);
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 32; ++x)
+        {
+            const bool inside = x >= 8 && x < 20 && y >= 4 && y < 12;
+            ESIA_CHECK(Px(clipped, x, y)[3] == (inside ? 255 : 0));
+            ESIA_CHECK(Px(visible, x, y)[3] == 255);
+            ESIA_CHECK(std::abs((int)Px(half, x, y)[3] - (inside && x >= 14 ? 128 : 0)) <= 1);
+        }
+}
+
+ESIA_TEST(SvgPaint, ViewportClipPrecedesViewBoxFitting)
+{
+    // A square viewBox fitted with slice extends above and below the rectangular viewport.
+    const std::string body = "width='12' height='6' viewBox='0 0 8 8' preserveAspectRatio='xMidYMid slice'>"
+                             "<rect width='8' height='8' fill='red'/>";
+    const std::string start = "<svg width='28' height='20'><g transform='translate(3 2) scale(1.5)'>";
+    const auto nested = Raster(start + "<svg x='2' y='4' " + body + "</svg></g></svg>", 28, 20);
+    const auto symbol = Raster(start + "<symbol id='s' " + body + "</symbol><use href='#s' x='2' y='4'/></g></svg>", 28, 20);
+    const auto expected = Raster("<svg width='28' height='20'><rect x='6' y='8' width='18' height='9' fill='red'/></svg>", 28, 20);
+    ESIA_CHECK(nested.pixels == expected.pixels);
+    ESIA_CHECK(symbol.pixels == expected.pixels);
+}
+
 ESIA_TEST(SvgPaint, SymbolResourcesFollowEachUseViewport)
 {
     const std::string defs =
