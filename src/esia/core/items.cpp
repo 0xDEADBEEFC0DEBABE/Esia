@@ -128,13 +128,32 @@ namespace esia
         return lastItem_.visible;
     }
 
+    Context::LastItem* Context::SubmittedItem(Id id)
+    {
+        if (id == 0)
+            return nullptr;
+        if (id == lastItem_.id)
+            return &lastItem_;
+        // A widget can register more than one part before asking about the first one's behavior.
+        for (auto it = priorItems_.rbegin(); it != priorItems_.rend(); ++it)
+            if (it->id == id)
+                return &*it;
+        return nullptr;
+    }
+
     bool Context::ItemHoverable(Id id, const Rect& bb, std::uint32_t itemFlags)
+    {
+        LastItem* item = SubmittedItem(id);
+        return HoverItem(id, bb, itemFlags | (item ? item->flags : 0u), item);
+    }
+
+    bool Context::HoverItem(Id id, const Rect& bb, std::uint32_t itemFlags, LastItem* item)
     {
         Window* w = CurrentWindow();
         if (!w || id == 0)
             return false;
-        if (id == lastItem_.id)
-            itemFlags |= lastItem_.flags;
+        if (item && (item->flags & ItemFlags_Disabled))
+            return false;   // ItemAdd already recorded the disabled item's hit
         RecordHit(*w, id, bb, itemFlags);
         if (hoveredWindow_ != w || !input_.MouseValid() || PressBlocked())
             return false;
@@ -160,16 +179,17 @@ namespace esia
         if (!claimed || (itemFlags & ItemFlags_Disabled))
             return false;
         hoveredId_ = id;
-        if (id == lastItem_.id)
-            lastItem_.hovered = true;
+        if (item)
+            item->hovered = true;
         return true;
     }
 
     ButtonResult Context::ButtonBehavior(Id id, const Rect& bb, std::uint32_t flags, std::uint32_t itemFlags)
     {
         ButtonResult r;
-        if (id == lastItem_.id)
-            itemFlags |= lastItem_.flags;
+        LastItem* item = SubmittedItem(id);
+        if (item)
+            itemFlags |= item->flags;
         if (itemFlags & ItemFlags_Disabled)
         {
             // claims the hover (ItemHoverable records it), never hovers or activates
@@ -177,12 +197,12 @@ namespace esia
                 ClearActiveId();
             if (id != 0 && focusId_ == id)
                 SetKeyboardFocusId(0);
-            ItemHoverable(id, bb, itemFlags);
+            HoverItem(id, bb, itemFlags, item);
             return r;
         }
         const std::uint32_t buttons = (flags & (ButtonFlags_MouseLeft | ButtonFlags_MouseRight | ButtonFlags_MouseMiddle)) ? flags : (flags | ButtonFlags_MouseLeft);
         const bool repeat = (flags & ButtonFlags_Repeat) != 0;
-        r.hovered = ItemHoverable(id, bb, itemFlags);
+        r.hovered = HoverItem(id, bb, itemFlags, item);
 
         bool clickedNow = false;
         if (r.hovered)
@@ -277,11 +297,8 @@ namespace esia
                 ClearActiveId();
             }
         }
-        if (id != 0 && id == lastItem_.id)
-        {
-            lastItem_.hovered = r.hovered;
-            lastItem_.pressed = r.pressed;
-        }
+        if (item && r.pressed)
+            item->pressed = true;
         return r;
     }
 

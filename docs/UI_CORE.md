@@ -113,7 +113,7 @@ hover in every frame, including the frame a touch moves and presses at once. `It
 it, a drag on them does not move the window), but `ItemHoverable` returns false and `ButtonBehavior` neither hovers
 nor activates. Disabling an item clears its active state and keyboard focus. The next Tab or Shift+Tab chooses
 an enabled, focusable item. `ButtonBehavior` takes
-the item flags; when called right after `ItemAdd` for the same id it also uses the flags given there.
+the item flags and also uses the flags from the most recent `ItemAdd` for the same id in this frame.
 
 **Buttons.** An item made active another way (`SetActiveId` from a key, a field that stays active) is kept alive by
 `ButtonBehavior` but not treated as held or released by a mouse button. `ButtonBehavior` activates on a click of an enabled mouse button over the item, holds while the button

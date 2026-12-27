@@ -633,6 +633,42 @@ ESIA_TEST(Context, StatusPreservesNonInteractiveAndClippedItems)
     h.End();
 }
 
+ESIA_TEST(Context, DelayedBehaviorUpdatesTheRegisteredItem)
+{
+    Harness h;
+    auto& c = h.ctx;
+    const Rect a(10, 10, 80, 50), b(10, 60, 80, 100), d(10, 110, 80, 150);
+    auto frame = [&](int over, bool press) {
+        h.Frame();
+        const Id first = c.GetId("first"), second = c.GetId("second"), disabled = c.GetId("disabled");
+        c.ItemAdd(first, a);
+        c.ItemAdd(second, b);
+        c.ItemAdd(disabled, d, ItemFlags_Disabled);
+        c.ItemAdd(0, Rect(0, 180, 100, 200));
+        const auto x = c.ButtonBehavior(first, a);
+        const auto y = c.ButtonBehavior(second, b);
+        const auto z = c.ButtonBehavior(disabled, d);
+        ESIA_CHECK(x.hovered == (over == 1) && x.pressed == (over == 1 && press));
+        ESIA_CHECK(y.hovered == (over == 2) && y.pressed == (over == 2 && press));
+        ESIA_CHECK(!z.hovered && !z.held && !z.pressed);
+        ESIA_CHECK(c.ItemStatusOf(first).hovered == x.hovered && c.ItemStatusOf(first).pressed == x.pressed);
+        ESIA_CHECK(c.ItemStatusOf(second).hovered == y.hovered && c.ItemStatusOf(second).pressed == y.pressed);
+        ESIA_CHECK(c.ItemStatusOf(disabled).disabled && !c.ItemStatusOf(disabled).hovered);
+        ESIA_CHECK(!c.LastItemHovered() && !c.LastItemStatus().pressed);
+        h.End();
+    };
+    frame(0, false);
+    for (int i = 1; i <= 3; ++i)
+    {
+        h.Move({40, 30.0f + 50 * (float)(i - 1)});
+        frame(i, false);
+        h.Down();
+        frame(i, false);
+        h.Up();
+        frame(i, true);
+    }
+}
+
 // Two claimants of one key never both see it, whatever order they are submitted in; the keyboard's owner (an editor)
 // outranks a per-key claim (the dialog around it)
 ESIA_TEST(Context, KeyOwnershipConflicts)

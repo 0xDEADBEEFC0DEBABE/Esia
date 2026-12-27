@@ -458,7 +458,7 @@ namespace esia
         // top (< 0 = none).
         void ItemSize(Vec2 size, float baseline = -1.0f);
         bool ItemHoverable(Id id, const Rect& bb, std::uint32_t itemFlags = ItemFlags_None);
-        // Mouse behavior of a button-like item. The item flags of the ItemAdd just before (same id) apply too.
+        // Mouse behavior of a button-like item. The flags of its latest ItemAdd this frame apply too.
         ButtonResult ButtonBehavior(Id id, const Rect& bb, std::uint32_t buttonFlags = ButtonFlags_None, std::uint32_t itemFlags = ItemFlags_None);
         Id LastItemId() const { return lastItem_.id; }
         const Rect& LastItemRect() const { return lastItem_.rect; }
@@ -575,6 +575,8 @@ namespace esia
             bool hovered = false, visible = false, pressed = false;
         };
         ItemStatus StatusOf(const LastItem& item) const;
+        LastItem* SubmittedItem(Id id);
+        bool HoverItem(Id id, const Rect& bb, std::uint32_t itemFlags, LastItem* item);
 
         Window* BeginWindow(Id id, std::string_view name, const WindowOptions& options, bool fullyOnScreen = false);
         Window* AddWindow(std::string_view name, Id id);
