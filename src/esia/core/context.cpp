@@ -406,7 +406,8 @@ namespace esia
             const float pixel = 1.0f / std::max(w->scaleKnown_ ? w->scale_ : MonitorScale(w->rect_), 1e-3f);
             if (autoSize)
                 sz = Vec2(std::ceil(sz.x / pixel - 1e-3f) * pixel, std::ceil(sz.y / pixel - 1e-3f) * pixel);
-            if (hasNextPos_ && applies(nextPosCond_))
+            const bool positioned = hasNextPos_ && applies(nextPosCond_);
+            if (positioned)
                 w->rect_ = Rect::FromSize(nextPos_ - sz * nextPivot_, sz);
             w->rect_.max = w->rect_.min + sz;
 
@@ -416,9 +417,9 @@ namespace esia
             {
                 sz = w->rect_.Size() * (scale / w->scale_);
                 sz = Vec2(Clamp(sz.x, w->minSize_.x, w->maxSize_.x), Clamp(sz.y, w->minSize_.y, w->maxSize_.y));
-                // hysteresis: the rescaled window must still be on the new monitor, or it would flip back and forth
-                // at the boundary (it is anchored at its top-left, where drags and SetNextWindowPos put it)
-                const Rect rescaled = Rect::FromSize(w->rect_.min, sz);
+                // Test the same placement that the next frame will use. Holding the old top-left
+                // while resizing a right-anchored window would move it back over the boundary.
+                const Rect rescaled = Rect::FromSize(positioned ? nextPos_ - sz * nextPivot_ : w->rect_.min, sz);
                 if (MonitorScale(rescaled) == scale)
                     w->rect_ = rescaled;
                 else

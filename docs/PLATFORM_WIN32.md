@@ -90,7 +90,7 @@ and hold as the right one). The core has no pointer events (id, type, pressure, 
 | `Platform(const Desc&)` | any | `inlineComposition`, `imeOnlyForTextInput`, `cursor` (`CursorMode::Always / WhenCapturing / Never`), `uiScale` |
 | `bool Attach(void* hwnd)` / `void Detach()` | window | serve / stop serving a window (a destroyed window detaches itself) |
 | `bool HandleMessage(hwnd, msg, wparam, lparam, intptr_t* result)` | window | first in the window procedure; true = return `*result`, skip `DefWindowProc` |
-| `void SetContext(Context*)` | UI | where input goes; `SetContext(nullptr)` returns once nothing is being queued into the old one |
+| `void SetContext(Context*)` | UI | When the receiver changes on an attached window, the old context queues focus loss to cancel its presses and composition. The new one receives the window's current focus. Rebinding the same context preserves held input. |
 | `FrameInfo Frame()` | any | client pixels, `dpiScale`, `scale`, `minimized`, `focused`; `Params(time)` -> `FrameParams` |
 | `void ApplyRequests(const PlatformRequests&)` | UI | after `EndFrame` |
 | `void Configure(ContextDesc&)` | before the context | clipboard callbacks (UTF-8 <-> UTF-16, `\n` <-> `\r\n`) and the user's double-click time and key repeat (Control Panel) |
@@ -139,7 +139,9 @@ The header states them; in short, as WGT's demo had them:
    inside a modal loop would make it wait); requests cross as one posted, registered message (not `WM_APP`: a host
    window may use those).
 3. Input crosses through `Context::QueueInput` (thread-safe); the platform holds a mutex while queueing, which is what
-   lets `SetContext(nullptr)` guarantee that the context can be destroyed right after it.
+   lets `SetContext(nullptr)` guarantee that the context can be destroyed right after it. Keep the old context
+   alive until the switch returns. A retained context processes its cancellation on the input queue, even if
+   reattached before the next frame. The window keeps its real capture until the last release or capture loss.
 4. `Frame`, the capture flags and `CloseRequested` are atomics / a small mutex: any thread.
 5. Shutdown of an app window: the render thread leaves its loop on `CloseRequested`, calls `SetContext(nullptr)`,
    releases the renderer, the device and the swap chain / surface, and only then `DestroyAppWindow`; the window

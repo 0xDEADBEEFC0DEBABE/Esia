@@ -885,6 +885,11 @@ namespace esia::platform::win32
         std::scoped_lock lock(impl_->contextMutex, impl_->frameMutex);
         if (impl_->context == ctx)
             return;
+        // The previous receiver will never see releases routed to the next one. Cancel its holds
+        // through the same queue as window messages, before publishing the new receiver. The HWND
+        // keeps its real focus and capture until Windows changes them or the held buttons go up.
+        if (impl_->context && impl_->hwnd.load())
+            impl_->context->QueueInput(InputEvent::FocusEvent(false));
         impl_->context = ctx;
         impl_->lastMousePos = Vec2(kNoMousePos, kNoMousePos);
         if (ctx && impl_->hwnd.load())

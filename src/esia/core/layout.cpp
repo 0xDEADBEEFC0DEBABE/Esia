@@ -647,7 +647,7 @@ namespace esia
 
     void Context::UpdateWheel()
     {
-        const Vec2 wheel = input_.Wheel();
+        const Vec2 wheel = input_.ScrollWheel();
         Window* w = hoveredWindow_;
         if ((wheel.x == 0.0f && wheel.y == 0.0f) || !w || activeId_ != 0 || PressBlocked())
             return;
@@ -660,9 +660,7 @@ namespace esia
         if (hitId_ != 0 && (hitFlags_ & ItemFlags_Wheel) && since > kWheelLatchSeconds)
             return;
         const float step = desc_.layout.scrollStep;
-        // shift + wheel scrolls horizontally, as on every desktop platform
-        const bool shift = (input_.Mods() & Mod_Shift) != 0;
-        const Vec2 delta(-(shift ? wheel.y : wheel.x) * step, shift ? 0.0f : -wheel.y * step);
+        const Vec2 delta = wheel * -step;
 
         // the innermost scroll child under the mouse that can move that way takes each axis, else its parents,
         // else the window

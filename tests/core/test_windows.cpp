@@ -313,6 +313,42 @@ ESIA_TEST(Context, DpiScalePerWindow)
     ESIA_CHECK(!changed);
 }
 
+ESIA_TEST(Context, DpiChangePreservesTheRequestedPivot)
+{
+    for (bool vertical : {false, true})
+    {
+        Harness h;
+        h.display = Vec2(800, 800);
+        auto& c = h.ctx;
+        c.SetMonitors({Monitor{Rect(0, 0, vertical ? 800.0f : 400.0f, vertical ? 400.0f : 800.0f), 1.0f},
+                       Monitor{Rect(vertical ? 0.0f : 400.0f, vertical ? 400.0f : 0.0f, 800, 800), 2.0f}});
+        const Vec2 pivot = vertical ? Vec2(0.5f, 1) : Vec2(1, 0.5f);
+        const auto frame = [&](float edge, float scale, bool changed) {
+            const Vec2 anchor = vertical ? Vec2(200, edge) : Vec2(edge, 200);
+            h.Frame();
+            c.SetNextWindowPos(anchor, Cond::Always, pivot);
+            c.SetNextWindowSize({100, 100}, Cond::FirstUse);
+            c.Begin("anchored");
+            const Window& w = *c.CurrentWindow();
+            ESIA_CHECK(w.Scale() == scale && w.ScaleChanged() == changed);
+            ESIA_CHECK(w.GetRect().Size() == Vec2(100, 100) * scale);
+            ESIA_CHECK(w.GetRect().min + w.GetRect().Size() * pivot == anchor);
+            c.End();
+            h.End();
+        };
+        frame(200, 1, false);
+        // Enlarging at this edge would put the center back on the first monitor.
+        for (int i = 0; i < 8; ++i)
+            frame(475, 1, false);
+        frame(650, 2, true);
+        frame(650, 2, false);
+        for (int i = 0; i < 8; ++i)
+            frame(475, 2, false);
+        frame(200, 1, true);
+        frame(200, 1, false);
+    }
+}
+
 ESIA_TEST(Context, AutoSizeWindow)
 {
     Harness h;

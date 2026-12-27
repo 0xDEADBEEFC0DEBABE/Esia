@@ -99,6 +99,39 @@ ESIA_TEST(Child, HitAndWheelReclipAfterParentScroll)
     }
 }
 
+ESIA_TEST(Layout, WheelUsesModifiersAtEachEvent)
+{
+    Harness h;
+    auto frame = [&] {
+        h.Frame();
+        h.Win("scroll", {0, 0}, {300, 300});
+        h.ctx.ItemSize({1000, 1000});
+        h.ctx.End();
+        h.End();
+        return h.ctx.FindWindowByName("scroll")->Scroll();
+    };
+    h.Move({50, 50});
+    h.KeyDown(Key::LeftShift, Mod_Shift);
+    frame();
+    h.Wheel(0, -1);
+    h.KeyUp(Key::LeftShift);
+    ESIA_CHECK(frame() == Vec2(48, 0));
+    ESIA_CHECK(h.ctx.Input().Wheel() == Vec2(0, -1) && h.ctx.Input().Mods() == 0);
+
+    // Opposite raw deltas cancel, but one was on the other axis when it happened.
+    h.Wheel(0, -1);
+    h.KeyDown(Key::LeftShift, Mod_Shift);
+    h.Wheel(0, 1);
+    ESIA_CHECK(frame() == Vec2(0, 48));
+    ESIA_CHECK(h.ctx.Input().Wheel() == Vec2() && h.ctx.Input().ScrollWheel() == Vec2(1, -1));
+    h.Wheel(-0.25f, -0.5f);
+    h.KeyUp(Key::LeftShift);
+    h.Wheel(0, -0.5f);
+    ESIA_CHECK(frame() == Vec2(36, 72));
+    ESIA_CHECK(h.ctx.Input().Wheel() == Vec2(-0.25f, -1));
+    ESIA_CHECK(frame() == Vec2(36, 72) && h.ctx.Input().ScrollWheel() == Vec2());
+}
+
 ESIA_TEST(Child, WheelUsesTheCurrentHit)
 {
     for (bool entering : {true, false})

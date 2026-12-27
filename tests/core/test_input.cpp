@@ -122,6 +122,43 @@ ESIA_TEST(Input, DragThreshold)
     ESIA_CHECK(in.MouseDelta() == Vec2(7, 4));
 }
 
+ESIA_TEST(Input, DragRemembersEveryMove)
+{
+    for (bool touch : {false, true})
+    {
+        const auto left = MouseButton::Left;
+        InputState in;
+        Frame(in, 1, {InputEvent::MouseMove({20, 20}), InputEvent::Button(left, true, touch)});
+        Frame(in, 2, {InputEvent::MouseMove({21, 20}), InputEvent::MouseMove({22, 20})});
+        ESIA_CHECK(!in.MouseDragging(left));
+        Frame(in, 3, {InputEvent::MouseMove({90, 20}), InputEvent::MouseMove({22, 20})});
+        ESIA_CHECK(in.MouseDragging(left) && in.MouseDragDelta(left) == Vec2(2, 0));
+        ESIA_CHECK(in.MouseDragging(left, 70) && !in.MouseDragging(left, 71));
+        ESIA_CHECK(in.MouseDelta() == Vec2());
+        Frame(in, 4, {InputEvent::MouseLeave()});
+        ESIA_CHECK(in.MouseDragDelta(left) == Vec2());
+        Frame(in, 5, {InputEvent::MouseMove({20, 20})});
+        ESIA_CHECK(in.MouseDragging(left) && !in.MouseDragging(left, 71));
+        Frame(in, 6, {InputEvent::Button(left, false)});
+        Frame(in, 7, {InputEvent::Button(left, true, touch)});
+        ESIA_CHECK(!in.MouseDragging(left));
+    }
+}
+
+ESIA_TEST(Input, FocusLossDoesNotDiscardCompletedInput)
+{
+    InputState in;
+    const MouseButton b = MouseButton::Left;
+    std::vector<InputEvent> events{InputEvent::MouseMove({20, 20}), InputEvent::Button(b, true),
+                                   InputEvent::MouseMove({21, 20}), InputEvent::TextEvent("typed"),
+                                   InputEvent::Button(b, false), InputEvent::FocusEvent(false)};
+    in.NewFrame(1.0, events);
+    ESIA_CHECK(in.MouseClicked(b) && in.MousePos() == Vec2(20, 20) && events.size() == 4);
+    in.NewFrame(1.1, events);
+    ESIA_CHECK(events.empty() && in.Text() == U"typed" && in.MouseReleased(b) && !in.MouseCanceled(b));
+    ESIA_CHECK(!in.Focused() && !in.MouseValid());
+}
+
 ESIA_TEST(Input, KeyRepeat)
 {
     InputState in;

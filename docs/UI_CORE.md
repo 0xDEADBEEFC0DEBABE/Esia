@@ -43,7 +43,8 @@ code. The architecture around the core (renderer, RHI, text) is in [REWRITE.md](
 `Context::NewFrame(FrameParams)`:
 
 1. the queued input is applied to `InputState` (a second change of the same button or key waits for the next
-   frame, `InputPending()` tells the host);
+   frame, `InputPending()` tells the host). A held button remembers the greatest distance from its press
+   across all accepted moves. Returning near the press later in the frame preserves the drag threshold crossing.
 2. last frame's hit, child and laid-out records become the ones this frame reads; windows that were not submitted
    last frame lose focus and drag; windows unused for `ContextDesc::retainFrames` frames are freed (with their
    child and item records), and so is unused `State<T>` storage;
@@ -295,7 +296,8 @@ whole). Integer layouts at scale 1 are unchanged.
 * **DPI per window**: `Context::SetMonitors(std::vector<Monitor>)` (rect in UI units, scale = physical pixels per
   UI unit). A window's `Scale()` is the scale of the monitor under its center (without monitors,
   `FrameParams::framebufferScale.x`); `ScaleChanged()` is true for the frame it changed, and the window's size is
-  scaled by the ratio (anchored at its top-left) so its content keeps its physical size. With hysteresis: the
+  scaled by the ratio so its content keeps its physical size. A `SetNextWindowPos` that applies this frame
+  keeps the requested pivot at the anchor through the scale change. Otherwise the top-left stays fixed. The
   switch happens only when the rescaled window is still centered on the new monitor, so a window on a boundary
   does not flip between two scales every frame. `Context::Scale()` is the current window's scale:
   widget metrics (`Theme::metrics.scale`) and the layout's pixel snapping use it.
@@ -330,7 +332,9 @@ drag-to-scroll checks it with `HoveredId() == 0`.
 | `SetNextScroll(Vec2)` | the next `Begin` / `BeginChild` starts at this offset (a negative component is left alone), clamped at its end to the range measured then, so it works on an area's first frame (restoring a saved position); on a window already begun this frame it is a request for its `End` |
 
 The wheel goes to the innermost scroll area under the mouse (from last frame's records) that can still move in that
-direction, else outward to its parents and the window; Shift+wheel scrolls horizontally. While it keeps turning it
+direction, else outward to its parents and the window. `InputState::ScrollWheel()` redirects vertical notches to
+the horizontal axis when Shift is held at that event, even if the key changes again in the same frame. Native
+horizontal notches stay horizontal. `Wheel()` keeps the raw input for widgets. While the wheel keeps turning it
 stays with the area it scrolled (per axis), as a browser latches it: the window scrolling a table in under the mouse
 does not hand the table the rest of the turn, and an area at its end does not pass it on to its parent halfway. A
 pause of 0.3 s, moving the mouse or leaving the window ends that. An item submitted with `ItemFlags_Wheel` (a plot

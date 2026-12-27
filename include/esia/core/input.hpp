@@ -144,10 +144,12 @@ namespace esia
         Vec2 MouseClickedPos(MouseButton b) const { return Button(b).clickPos; }
         // The button's last press was a finger's (InputEvent::touch): held or released, until the next press.
         bool MouseTouch(MouseButton b) const { return Button(b).touch; }
-        // Movement since the press (zero until it passed the drag threshold, unless threshold < 0).
+        // Movement from the press to the current position once any move crossed the threshold.
+        // A negative threshold uses config.dragThreshold. No delta while the position is invalid.
         Vec2 MouseDragDelta(MouseButton b, float threshold = -1.0f) const;
         bool MouseDragging(MouseButton b, float threshold = -1.0f) const;
-        Vec2 Wheel() const { return wheel_; }
+        Vec2 Wheel() const { return wheel_; }   // raw notches, before modifiers
+        Vec2 ScrollWheel() const { return scrollWheel_; }   // vertical notches with Shift go to X at event time
 
         // ---- keyboard
         bool KeyDown(Key k) const { return KeyAt(k).down; }
@@ -198,7 +200,7 @@ namespace esia
         float deltaTime_ = 0.0f;
         bool started_ = false;
         Vec2 mousePos_{kNoMousePos, kNoMousePos}, mousePrev_{kNoMousePos, kNoMousePos}, mouseDelta_;
-        Vec2 wheel_;
+        Vec2 wheel_, scrollWheel_;
         std::array<ButtonState, (int)MouseButton::Count> mouse_{};
         std::array<KeyState, (int)Key::Count> keys_{};
         std::uint32_t mods_ = 0;
