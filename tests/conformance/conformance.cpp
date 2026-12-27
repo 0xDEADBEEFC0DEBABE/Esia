@@ -37,6 +37,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#if defined(ESIA_TEST_WARP_DLL)
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace esia;
@@ -463,6 +466,18 @@ int main(int argc, char** argv)
         }
     }
 
+#if defined(ESIA_TEST_WARP_DLL)
+    // Load the pinned WARP before DXGI creates a device, and keep it for the life of this test process.
+    if (o.backends.size() == 1 && o.backends[0] == "d3d12")
+    {
+        if (!LoadLibraryExW(ESIA_TEST_WARP_DLL, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32))
+        {
+            std::fprintf(stderr, "Could not load the configured WARP (Windows error %lu)\n", GetLastError());
+            return 1;
+        }
+        std::printf("D3D12 conformance WARP: %ls\n", ESIA_TEST_WARP_DLL);
+    }
+#endif
     rhi::RegisterBuiltinBackends();
     if (o.list)
     {

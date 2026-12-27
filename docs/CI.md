@@ -14,7 +14,7 @@ A conformance test that finds no device for its backend exits with 77 and CTest 
 the JUnit report. The lists live in the script so that disabling a backend at configure time leaves a visible
 gap. Each required test must be present and run, including both conformance modes for each required GPU backend.
 An additional `--require` takes one exact CTest name and can be repeated. Use `--suite` in place of the old
-grouped regular expressions. The workflow-specific known scene exceptions still apply.
+grouped regular expressions. The current workflows require CTest itself to succeed.
 
 Both Windows presets build with `ESIA_DOTNET_TESTS=ON` and require `esia_csharp_check`, which compares the
 C and C# drawing results. The Linux workflow runs the report tests, also runnable locally with
@@ -96,12 +96,13 @@ reproducing them with a stack):
 | `esia_conformance_d3d9`, `_frames`, `esia_hdr_d3d9`, `esia_c_api_render_d3d9` | The runner's Direct3D 9 device is WARP's D3D9 emulation (`Warp9UM` in `d3d10warp.dll` on the Hyper-V video adapter). Its ps_3_0 translator writes out of bounds translating the FX pixel shader (and the HDR tests' shaders: `0xC0000374` right after their ps_3_0 programs compile): access violation in `d3d10warp!ShaderConv::CContext::EmitDstInstruction` from `Translate_TEXLDL`, under `IDirect3DDevice9::DrawIndexedPrimitive`, with full page heap on (without it: `0xC0000374` heap corruption or `0xC0000005`, every scene, with or without the debug layer). `esia_rhi_d3d9_tests` pass and still run. |
 | `esia_rhi_vulkan_tests`, `esia_conformance_vulkan*`, `esia_hdr_vulkan`, `esia_c_api_render_vulkan` | mesa-dist-win 26.2.3's lavapipe corrupts its own heap on Windows: page-heap stop "corrupted start stamp" in `RtlFreeHeap` called from `vulkan_lvp.dll`'s `vkFreeMemory` (from `VulkanDevice::ReleaseTex`, a plain `vkDestroyImage` + `vkFreeMemory` without allocator callbacks) and from lavapipe's own queue thread. The same happens with the validation layer off (`ESIA_VULKAN_VALIDATION=0`), and the same tests are clean under AddressSanitizer with lavapipe on Linux. |
 
-**Known failure** (`KNOWN_WARP` in `windows.yml`: listed with its numbers in the summary, a warning, not a job
-failure; any other failure fails the job, and the entry is reported when it stops failing):
-
-| Test | Scene | Numbers | Why |
-| --- | --- | --- | --- |
-| `esia_conformance_d3d12`, `_frames` | `glow_layer` | max delta 235, 0.081 - 0.082 % of the pixels over 10, mean delta 0.052 - 0.055 | see section 4 |
+**D3D12 conformance** uses [Microsoft.Direct3D.WARP 1.0.23](https://www.nuget.org/packages/Microsoft.Direct3D.WARP/1.0.23)
+from a private runner directory. The package hash is pinned in `windows.yml`. The runner's older WARP produced
+stray glow pixels in `glow_layer`, `path_strokes` and `path_lines` and their row variants. The same golden
+images and tolerances apply to all these scenes. There are no known-failure allowances in the job.
+To reproduce this configuration set `ESIA_D3D_DRIVER=warp` and pass `-DESIA_TEST_WARP_DLL:FILEPATH=<absolute path>`
+to CMake with the x64 release DLL in a separate directory. This option affects only `esia_conformance --backend d3d12`.
+Other tests and library consumers keep the system driver.
 
 Required: the null, D3D10 / 11 / 12 and OpenGL / GLES conformance tests (single frame and `--frames 3`), every D3D
 unit test (including D3D9's), the OpenGL unit tests and the text tests.
