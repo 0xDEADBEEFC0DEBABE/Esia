@@ -43,12 +43,23 @@ float4 QuadColor(float4 packed)
     return float4(r, g, b, packed.w) / 255.0;
 }
 
-// ... and its uv at the corner
+// Mirrors QuadInstance::PackUvPair. Values beyond the two 12-bit fields encode an edge at 1.0.
+float2 QuadUvPair(float packed)
+{
+    if (packed >= 16777216.0)
+    {
+        const float edge = (packed - 16777216.0) * 0.5;
+        return edge <= 4096.0 ? float2(4096.0, edge) : float2(edge - 4097.0, 4096.0);
+    }
+    const float v = floor(packed / 4096.0);
+    return float2(packed - v * 4096.0, v);
+}
+
 float2 QuadUv(float4 packed, bool right, bool bottom)
 {
-    const float v0 = floor(packed.x / 4096.0), u0 = packed.x - v0 * 4096.0;
-    const float dv = floor(packed.y / 4096.0), du = packed.y - dv * 4096.0;
-    return float2(u0 + (right ? du : 0.0), v0 + (bottom ? dv : 0.0)) / 4096.0;
+    const float2 origin = QuadUvPair(packed.x);
+    const float2 extent = QuadUvPair(packed.y);
+    return (origin + float2(right ? extent.x : 0.0, bottom ? extent.y : 0.0)) / 4096.0;
 }
 
 // Textured quads alone: their two rows, for esia_ui.hlsl's pixel shaders
