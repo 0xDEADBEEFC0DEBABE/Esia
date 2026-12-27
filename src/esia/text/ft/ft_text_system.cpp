@@ -922,7 +922,7 @@ namespace esia::text
                 if (bitmapFaces_ > 0)
                     bitmapLock.lock();   // a bitmap font changes while it is shaped (as in GetLayout)
                 Itemize((std::uint16_t)(font.id - 1), text);
-                Shape(text, font.size);
+                Shape(text, font.size, runs_, glyphs_);
                 BuildClusters(text);
                 // every glyph's left edge as PlaceLine puts it: the runs left to right, a right-to-left run reversed
                 glyphX_.assign(glyphs_.size(), 0.0f);
@@ -2150,7 +2150,7 @@ namespace esia::text
                                  float baseline, Layout& layout)
             {
                 Itemize(primary, para);
-                Shape(para, size);
+                Shape(para, size, runs_, glyphs_);
                 BuildClusters(para);
                 BreakLines(maxWidth);
                 for (Line& line : lines_)
@@ -2266,13 +2266,13 @@ namespace esia::text
                 }
             }
 
-            // HarfBuzz per run, in design units; glyphs_ in logical order (right-to-left runs reversed back).
-            void Shape(std::string_view para, float size)
+            // HarfBuzz per run, in design units; glyphs in logical order (right-to-left runs reversed back).
+            void Shape(std::string_view para, float size, std::span<const Run> runs, std::vector<RunGlyph>& glyphs)
             {
-                glyphs_.clear();
-                for (std::uint32_t r = 0; r < (std::uint32_t)runs_.size(); ++r)
+                glyphs.clear();
+                for (std::uint32_t r = 0; r < (std::uint32_t)runs.size(); ++r)
                 {
-                    const Run& run = runs_[r];
+                    const Run& run = runs[r];
                     const float runSize = Snapped(run.face, size);   // before shaping: a bitmap font's strike
                     const Face& face = *faces_[run.face];
                     hb_buffer_clear_contents(buffer_);
@@ -2296,7 +2296,7 @@ namespace esia::text
                     // shaping added (kerning, marks), rounded to whole pixels too
                     const bool hinted = HintedAdvances() && face.ft && !face.platform && !face.bitmap && !face.colorStrikes;
                     const float ppu = params_.pixelsPerUnit, ppem = runSize * ppu;
-                    const std::size_t first = glyphs_.size();
+                    const std::size_t first = glyphs.size();
                     for (unsigned i = 0; i < n; ++i)
                     {
                         RunGlyph g;
@@ -2323,10 +2323,10 @@ namespace esia::text
                             if (hinted)
                                 g.advance = std::round(g.advance * ppu) / ppu;
                         }
-                        glyphs_.push_back(g);
+                        glyphs.push_back(g);
                     }
                     if (run.rtl)
-                        std::reverse(glyphs_.begin() + (std::ptrdiff_t)first, glyphs_.end());
+                        std::reverse(glyphs.begin() + (std::ptrdiff_t)first, glyphs.end());
                 }
             }
 
@@ -2409,32 +2409,15 @@ namespace esia::text
             // U+2026 (or "..." when no font has it) into ellipsis_; returns its advance.
             float ShapeEllipsis(std::uint16_t primary, float size)
             {
-                ellipsis_.clear();
-                std::uint16_t face = PickFace(primary, 0x2026, -1);
+                const std::uint16_t face = PickFace(primary, 0x2026, -1);
                 const bool single = faces_[face]->Has(0x2026);
-                if (!single)
-                    face = primary;
-                const float faceSize = Snapped(face, size);
-                const Face& f = *faces_[face];
-                hb_buffer_clear_contents(buffer_);
-                hb_buffer_add_utf8(buffer_, single ? "\xE2\x80\xA6" : "...", -1, 0, -1);
-                hb_buffer_guess_segment_properties(buffer_);
-                hb_shape(f.hb, buffer_, nullptr, 0);
-                unsigned n = 0;
-                const hb_glyph_info_t* info = hb_buffer_get_glyph_infos(buffer_, &n);
-                const hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(buffer_, nullptr);
-                const float k = faceSize / f.upem;
+                // Use the same hinted advances and pixel density as Measure, keeping the paragraph's runs intact.
+                const std::string_view dots = single ? "\xE2\x80\xA6" : "...";
+                const Run run{0, (std::uint32_t)dots.size(), single ? face : primary};
+                Shape(dots, size, {&run, 1}, ellipsis_);
                 float advance = 0.0f;
-                for (unsigned i = 0; i < n; ++i)
-                {
-                    RunGlyph g;
-                    g.face = face;
-                    g.glyph = (std::uint16_t)info[i].codepoint;
-                    g.advance = (float)pos[i].x_advance * k;
-                    g.offset = Vec2((float)pos[i].x_offset * k, -(float)pos[i].y_offset * k);
-                    ellipsis_.push_back(g);
+                for (const RunGlyph& g : ellipsis_)
                     advance += g.advance;
-                }
                 return advance;
             }
 
@@ -2454,7 +2437,7 @@ namespace esia::text
                 if (ink <= maxWidth + kSlack)
                     return;
                 const float avail = maxWidth - ShapeEllipsis(primary, size);
-                if (avail < 0.0f)
+                if (avail < -kSlack)
                 {
                     line.c1 = line.c0;   // keep the line box, but even the ellipsis would overrun it
                     return;

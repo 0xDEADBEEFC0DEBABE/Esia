@@ -230,18 +230,33 @@ ESIA_TEST(FreeType, BreaksLinesAndTrims)
 ESIA_TEST(FreeType, EllipsisNeedsRoomForTheDots)
 {
     Fixture f;
-    const text::FontRef fr{f.droid, 16.0f};
-    const auto dots = f.ts->Measure(fr, "\xE2\x80\xA6");
-    const float width = dots.size.x;
-    for (float limit : {1.0f, width - 0.25f, width, width + 0.25f})
+    const text::FontId karla = f.ts->AddFontFile((kFonts + "/Karla-Regular.ttf").c_str());
+    ESIA_CHECK(karla != 0);
+    auto check = [&](text::FontRef fr, const char* suffix, std::size_t count) {
+        const auto dots = f.ts->Measure(fr, suffix);
+        const float width = dots.size.x;
+        // A measured box can lose a bit when expressed as two floating-point coordinates.
+        const float rounded = std::nextafter(width, 0.0f);
+        for (float limit : {1.0f, width - 0.25f, rounded, width, width + 0.25f})
+        {
+            DrawList dl = NewList();
+            const auto m = f.ts->Measure(fr, "Title", limit, text::TextFlags_Ellipsis);
+            ESIA_CHECK(m.lines == 1 && m.size.y == dots.size.y);
+            ESIA_CHECK_NEAR(m.size.x, limit < rounded ? 0.0f : width, 1e-4f);
+            const Vec2 size = f.ts->Draw(dl, fr, Vec2(), Color::Black(), "Title", limit, text::TextFlags_Ellipsis);
+            ESIA_CHECK(size == m.size);
+            ESIA_CHECK(Quads(dl).size() == (limit < rounded ? 0u : count));
+        }
+    };
+    for (const auto& rendering : {text::TextRendering::Design(), text::TextRendering::Crisp()})
     {
-        DrawList dl = NewList();
-        const auto m = f.ts->Measure(fr, "Title", limit, text::TextFlags_Ellipsis);
-        ESIA_CHECK(m.lines == 1 && m.size.y == dots.size.y);
-        ESIA_CHECK_NEAR(m.size.x, limit < width ? 0.0f : width, 1e-4f);
-        const Vec2 size = f.ts->Draw(dl, fr, Vec2(), Color::Black(), "Title", limit, text::TextFlags_Ellipsis);
-        ESIA_CHECK(size == m.size);
-        ESIA_CHECK(Quads(dl).size() == (limit < width ? 0u : 1u));
+        f.ts->SetRendering(rendering);
+        for (float scale : {1.0f, 1.25f, 1.5f})
+        {
+            f.ts->NewFrame({scale});
+            check({f.droid, 16.0f}, "\xE2\x80\xA6", 1);
+            check({karla, 15.0f}, "...", 3);   // no U+2026 in Karla
+        }
     }
 }
 
