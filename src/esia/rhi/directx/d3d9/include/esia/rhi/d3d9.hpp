@@ -22,7 +22,7 @@
 // * WrapRenderTarget returns the same texture for the same surface and holds a reference to it (DestroyTexture it
 //   before IDirect3DDevice9Ex::ResetEx). Pass the texture that owns the surface to make it sampleable (the no-copy
 //   capture path); a multisampled surface is resolved with StretchRect when captured.
-// * The device's state (render states, samplers, shaders, streams, viewport, scissor, render target 0, depth
+// * The device's state (render states, samplers, shaders, streams, viewport, scissor, all render targets, depth
 //   stencil surface) is saved at BeginFrame and restored at EndFrame (restoreHostState).
 // * FrameDesc::nativeContext stays null; NativeRenderState() (host draw callbacks) returns the IDirect3DDevice9*.
 #pragma once

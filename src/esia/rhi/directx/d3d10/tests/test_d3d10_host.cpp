@@ -11,8 +11,11 @@ using esia::rhi::d3d::ComPtr;
 ESIA_TEST(D3D10Host, WrapDrawRestore)
 {
     ComPtr<ID3D10Device> device;
-    if (FAILED(D3D10CreateDevice(nullptr, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_SDK_VERSION, &device)))
+    const bool warp = rhi::d3d::UseWarpFromEnvironment();
+    const auto driver = warp ? D3D10_DRIVER_TYPE_WARP : D3D10_DRIVER_TYPE_HARDWARE;
+    if (FAILED(D3D10CreateDevice(nullptr, driver, nullptr, 0, D3D10_SDK_VERSION, &device)))
     {
+        ESIA_CHECK(!warp);   // CI explicitly requests WARP, so its absence is a failure
         std::printf("  skipped: no D3D10 device\n");
         return;
     }
@@ -49,7 +52,36 @@ ESIA_TEST(D3D10Host, WrapDrawRestore)
     device->RSSetViewports(1, &hostVp);
     device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_POINTLIST);
 
+    // The destination is bound as a host input both inside and outside Esia's texture slots.
+    D3D10_SHADER_RESOURCE_VIEW_DESC sv = {};
+    sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sv.ViewDimension = D3D10_SRV_DIMENSION_TEXTURE2D;
+    sv.Texture2D.MipLevels = 1;
+    ComPtr<ID3D10ShaderResourceView> srv;
+    ESIA_CHECK(SUCCEEDED(device->CreateShaderResourceView(tex.Get(), &sv, &srv)));
+    if (!srv)
+        return;
+    device->PSSetShaderResources(7, 1, srv.GetAddressOf());
+    device->PSSetShaderResources(8, 1, srv.GetAddressOf());
+    device->VSSetShaderResources(8, 1, srv.GetAddressOf());
+    device->GSSetShaderResources(0, 1, srv.GetAddressOf());
+    auto checkInputs = [&](ID3D10ShaderResourceView* expected) {
+        auto check = [&](auto get, UINT slot) {
+            ComPtr<ID3D10ShaderResourceView> view;
+            (device.Get()->*get)(slot, 1, &view);
+            ESIA_CHECK(view.Get() == expected);
+        };
+        check(&ID3D10Device::PSGetShaderResources, 7);
+        check(&ID3D10Device::PSGetShaderResources, 8);
+        check(&ID3D10Device::VSGetShaderResources, 8);
+        check(&ID3D10Device::GSGetShaderResources, 0);
+    };
+
     rhi::FrameDesc fd;
+    ESIA_CHECK(dev->BeginFrame(fd));
+    dev->EndFrame();
+    checkInputs(srv.Get());
+
     ESIA_CHECK(dev->BeginFrame(fd));
     rhi::PassDesc p;
     p.target = t;
@@ -57,9 +89,11 @@ ESIA_TEST(D3D10Host, WrapDrawRestore)
     p.clearColor[0] = 0.5f;   // stored value: 128 through the sRGB view
     p.clearColor[3] = 1.0f;
     dev->BeginPass(p);
+    checkInputs(nullptr);
     ESIA_CHECK(dev->NativeRenderState() == device.Get());
     dev->EndPass();
     dev->EndFrame();
+    checkInputs(srv.Get());
 
     UINT n = 1;
     D3D10_VIEWPORT vp = {};
@@ -73,5 +107,11 @@ ESIA_TEST(D3D10Host, WrapDrawRestore)
     ESIA_CHECK(dev->ReadPixels(t, rhi::IRect{31, 15, 32, 16}, px) && px.size() == 4);
     if (px.size() == 4)
         ESIA_CHECK(std::abs(px[0] - 128) <= 1 && px[1] == 0 && px[3] == 255);
+    device->ClearState();
+    ESIA_CHECK(dev->BeginFrame(fd));
+    dev->BeginPass(p);
+    dev->EndPass();
+    dev->EndFrame();
+    checkInputs(nullptr);   // no stale references from the previous frame
     dev->DestroyTexture(t);
 }

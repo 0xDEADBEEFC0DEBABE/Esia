@@ -209,6 +209,58 @@ ESIA_TEST(D3D9Host, WrapDrawRestore)
     dev->DestroyTexture(t);
 }
 
+ESIA_TEST(D3D9Host, RestoreMultipleRenderTargets)
+{
+    const HostDevice host;
+    IDirect3DDevice9* device = host.device.Get();
+    D3DCAPS9 caps{};
+    if (!device || FAILED(device->GetDeviceCaps(&caps)) || caps.NumSimultaneousRTs < 2)
+    {
+        std::printf("  skipped: no D3D9 multiple render targets\n");
+        return;
+    }
+    auto dev = rhi::d3d9::CreateDevice(device, true);
+    ESIA_CHECK(dev != nullptr);
+    if (!dev)
+        return;
+    ComPtr<IDirect3DSurface9> primary, secondary, pass;
+    for (auto* out : {&primary, &secondary, &pass})
+        ESIA_CHECK(SUCCEEDED(device->CreateRenderTarget(16, 16, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, out, nullptr)));
+    if (!primary || !secondary || !pass)
+        return;
+    ESIA_CHECK(SUCCEEDED(device->SetRenderTarget(0, primary.Get())));
+    const auto target = rhi::d3d9::WrapRenderTarget(*dev, pass.Get());
+    ESIA_CHECK((bool)target);
+    auto current = [&](DWORD slot) {
+        ComPtr<IDirect3DSurface9> surface;
+        device->GetRenderTarget(slot, &surface);
+        return surface;
+    };
+    const DWORD slots[] = {1, caps.NumSimultaneousRTs - 1, 0};
+    for (DWORD slot : slots)
+    {
+        // Each new frame must capture the current bindings, including any slots that are now empty.
+        if (slot)
+            ESIA_CHECK(SUCCEEDED(device->SetRenderTarget(slot, secondary.Get())));
+        ESIA_CHECK(dev->BeginFrame({}));
+        rhi::PassDesc p;
+        p.target = target;
+        p.load = rhi::LoadOp::Clear;
+        dev->BeginPass(p);
+        ESIA_CHECK(current(0).Get() == pass.Get());
+        for (DWORD i = 1; i < caps.NumSimultaneousRTs; ++i)
+            ESIA_CHECK(!current(i));
+        dev->EndPass();
+        dev->EndFrame();
+        ESIA_CHECK(current(0).Get() == primary.Get());
+        for (DWORD i = 1; i < caps.NumSimultaneousRTs; ++i)
+            ESIA_CHECK(current(i).Get() == (i == slot ? secondary.Get() : nullptr));
+        if (slot)
+            ESIA_CHECK(SUCCEEDED(device->SetRenderTarget(slot, nullptr)));
+    }
+    dev->DestroyTexture(target);
+}
+
 // Background FX variants (Caps::asyncPipelines): CreatePipeline returns at once with a Pending variant that compiles
 // on a worker; GetPipelineStatus makes its shaders on the render thread when it is done; it is never bound before.
 ESIA_TEST(D3D9Pipelines, BackgroundVariants)

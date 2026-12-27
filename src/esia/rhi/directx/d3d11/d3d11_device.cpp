@@ -5,8 +5,9 @@
 // D3D11_ASYNC_GETDATA_DONOTFLUSH, and the host's pipeline state saved and restored around the frame.
 #include "esia/rhi/d3d11.hpp"
 #include "d3d_shader.hpp"
+#include "d3d_host_inputs.hpp"
 #include "esia/rhi/backend_registry.hpp"
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3d11sdklayers.h>
 #include <algorithm>
 #include <cstdio>
@@ -43,6 +44,7 @@ namespace esia::rhi::d3d11
             ComPtr<ID3D11DomainShader> ds;
             ID3D11Buffer* vsCb[3] = {};
             ID3D11Buffer* psCb[3] = {};
+            UINT vsStart[3] = {}, vsCount[3] = {}, psStart[3] = {}, psCount[3] = {};
             D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
             ComPtr<ID3D11Buffer> ib;
             DXGI_FORMAT ibFormat = DXGI_FORMAT_UNKNOWN;
@@ -56,7 +58,7 @@ namespace esia::rhi::d3d11
             BOOL predicateValue = FALSE;
             ID3D11UnorderedAccessView* uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
 
-            void Capture(ID3D11DeviceContext* c)
+            void Capture(ID3D11DeviceContext* c, ID3D11DeviceContext1* ranged)
             {
                 scissorCount = viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
                 c->RSGetScissorRects(&scissorCount, scissors);
@@ -72,8 +74,16 @@ namespace esia::rhi::d3d11
                 c->GSGetShader(&gs, nullptr, nullptr);
                 c->HSGetShader(&hs, nullptr, nullptr);
                 c->DSGetShader(&ds, nullptr, nullptr);
-                c->VSGetConstantBuffers(0, 3, vsCb);
-                c->PSGetConstantBuffers(0, 3, psCb);
+                if (ranged)
+                {
+                    ranged->VSGetConstantBuffers1(0, 3, vsCb, vsStart, vsCount);
+                    ranged->PSGetConstantBuffers1(0, 3, psCb, psStart, psCount);
+                }
+                else
+                {
+                    c->VSGetConstantBuffers(0, 3, vsCb);
+                    c->PSGetConstantBuffers(0, 3, psCb);
+                }
                 c->IAGetPrimitiveTopology(&topology);
                 c->IAGetIndexBuffer(&ib, &ibFormat, &ibOffset);
                 c->IAGetVertexBuffers(0, 2, vbs, vbStrides, vbOffsets);
@@ -93,7 +103,7 @@ namespace esia::rhi::d3d11
                         std::exchange(p, nullptr)->Release();
             }
 
-            void Restore(ID3D11DeviceContext* c)
+            void Restore(ID3D11DeviceContext* c, ID3D11DeviceContext1* ranged)
             {
                 UINT targets = 0;
                 for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
@@ -116,8 +126,16 @@ namespace esia::rhi::d3d11
                 c->GSSetShader(gs.Get(), nullptr, 0);
                 c->HSSetShader(hs.Get(), nullptr, 0);
                 c->DSSetShader(ds.Get(), nullptr, 0);
-                c->VSSetConstantBuffers(0, 3, vsCb);
-                c->PSSetConstantBuffers(0, 3, psCb);
+                if (ranged)
+                {
+                    ranged->VSSetConstantBuffers1(0, 3, vsCb, vsStart, vsCount);
+                    ranged->PSSetConstantBuffers1(0, 3, psCb, psStart, psCount);
+                }
+                else
+                {
+                    c->VSSetConstantBuffers(0, 3, vsCb);
+                    c->PSSetConstantBuffers(0, 3, psCb);
+                }
                 c->IASetPrimitiveTopology(topology);
                 c->IASetIndexBuffer(ib.Get(), ibFormat, ibOffset);
                 c->IASetVertexBuffers(0, 2, vbs, vbStrides, vbOffsets);
@@ -136,6 +154,8 @@ namespace esia::rhi::d3d11
 
         struct Tex
         {
+            bool hostShaderInput = false;   // the host can bind an SRV even if Esia cannot use a raw view
+            std::uint64_t checkedFrame = 0;
             ComPtr<ID3D11Texture2D> tex;
             ComPtr<ID3D11ShaderResourceView> srv;
             ComPtr<ID3D11RenderTargetView> rtv;
@@ -221,6 +241,11 @@ namespace esia::rhi::d3d11
             }
             if (!d3d::ShaderCompilerAvailable(error))
                 return false;
+            // The original SetConstantBuffers API loses the host's subrange even on an empty frame.
+            D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
+            if (restore_ && SUCCEEDED(dev_->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof(options))) &&
+                options.ConstantBufferOffsetting)
+                ctx_.As(ranged_);
             if (log_.DebugLayer() && FAILED(dev_.As(info_)))
                 log_.Log(LogLevel::Warning, "debug messages requested, but the device has no ID3D11InfoQueue (created without D3D11_CREATE_DEVICE_DEBUG?)");
 
@@ -413,6 +438,7 @@ namespace esia::rhi::d3d11
                            ((td.BindFlags & D3D11_BIND_SHADER_RESOURCE) && td.SampleDesc.Count == 1 && rawView ? TextureUsage_Sampled : 0u);
             t.rtv = rtv;
             t.hostView = rtv;
+            t.hostShaderInput = (td.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
             // resolves and staging copies need a typed format: the view's for typeless storage
             const bool typeless = d3d::DxgiRaw(td.Format) != td.Format && !d3d::DxgiIsSrgb(td.Format);
             t.resolveFormat = typeless ? rv.Format : td.Format;
@@ -597,7 +623,7 @@ namespace esia::rhi::d3d11
             // with restoreHostState, what the frame changes is captured and put back (ClearState would also drop the
             // host's compute, stream-output and UAV bindings, which are not); without it, start from a clean state
             if (restore_)
-                host_.Capture(ctx_.Get());
+                host_.Capture(ctx_.Get(), ranged_.Get());
             else if (!owned_)
                 ctx_->ClearState();   // what the host left bound must not reach Esia's draws
             if (caps_.timestampQueries)
@@ -636,7 +662,10 @@ namespace esia::rhi::d3d11
                 s.pending = s.frame.frameEnd > 0;
             }
             if (restore_)
-                host_.Restore(ctx_.Get());   // without it the host relies on no state after the frame: left as it is
+            {
+                host_.Restore(ctx_.Get(), ranged_.Get());
+                hostInputs_.Restore(ctx_.Get());
+            }
             DrainMessages();
         }
 
@@ -651,6 +680,11 @@ namespace esia::rhi::d3d11
             ID3D11ShaderResourceView* none[kTextureSlots] = {};
             ctx_->PSSetShaderResources(0, kTextureSlots, none);
             ctx_->VSSetShaderResources(0, kTextureSlots, none);
+            if (restore_ && t->hostShaderInput && t->checkedFrame != frame_)
+            {
+                hostInputs_.Unbind(ctx_.Get(), t->tex.Get());
+                t->checkedFrame = frame_;
+            }
             ApplyPassState();
             if (desc.load == LoadOp::Clear)
             {
@@ -999,6 +1033,7 @@ namespace esia::rhi::d3d11
 
         ComPtr<ID3D11Device> dev_;
         ComPtr<ID3D11DeviceContext> ctx_;
+        ComPtr<ID3D11DeviceContext1> ranged_;   // only with host restoration and constant-buffer offset support
         bool restore_ = true;
         bool owned_ = false;   // Desc::ownsContext: the state is what Esia's last frame left
         d3d::Logger log_;
@@ -1025,6 +1060,7 @@ namespace esia::rhi::d3d11
         ComPtr<ID3D11Buffer> cbs_[3];
 
         HostState host_;
+        d3d::HostInputs<ID3D11DeviceContext, ID3D11Resource, ID3D11ShaderResourceView, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> hostInputs_;
         bool hostTouched_ = false;
         Tex* pass_ = nullptr;
         std::uint64_t frame_ = 0;
