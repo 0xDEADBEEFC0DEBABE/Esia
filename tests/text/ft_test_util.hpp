@@ -23,6 +23,17 @@ namespace esia::texttest
         TextureId texture = 0;
     };
 
+    inline Vec2 QuadUvPair(float packed)
+    {
+        if (packed >= 16777216.0f)
+        {
+            const float edge = (packed - 16777216.0f) * 0.5f;
+            return edge <= 4096.0f ? Vec2(4096, edge) : Vec2(edge - 4097.0f, 4096);
+        }
+        const float v = std::floor(packed / 4096.0f);
+        return Vec2(packed - 4096.0f * v, v);
+    }
+
     // the glyph quads of a draw list: its instanced quads decoded as the shaders do (QuadInstance), and quads of
     // geometry (AddRectFilledUV: corners 0 and 2 of every 6 indices are min and max)
     inline std::vector<Quad> Quads(const DrawList& dl)
@@ -35,11 +46,10 @@ namespace esia::texttest
                 for (std::uint32_t i = c.first; i < c.first + c.count; ++i)
                 {
                     const QuadInstance& q = dl.Quads()[i];
-                    const float v0 = std::floor(q.packed[0] / 4096.0f), u0 = q.packed[0] - v0 * 4096.0f;
-                    const float dv = std::floor(q.packed[1] / 4096.0f), du = q.packed[1] - dv * 4096.0f;
+                    const Vec2 start = QuadUvPair(q.packed[0]), extent = QuadUvPair(q.packed[1]);
                     const std::uint32_t color = (std::uint32_t)q.packed[2] | ((std::uint32_t)q.packed[3] << 24);
-                    out.push_back({Rect(q.rect[0], q.rect[1], q.rect[2], q.rect[3]), Vec2(u0 / 4096.0f, v0 / 4096.0f),
-                                   Vec2((u0 + du) / 4096.0f, (v0 + dv) / 4096.0f), color, c.texture});
+                    out.push_back({Rect(q.rect[0], q.rect[1], q.rect[2], q.rect[3]), start * (1.0f / 4096),
+                                   (start + extent) * (1.0f / 4096), color, c.texture});
                 }
             }
             else if (c.kind == DrawCmdKind::Geometry)

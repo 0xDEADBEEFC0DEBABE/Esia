@@ -1299,7 +1299,7 @@ namespace esia::conformance
             lcd.needsDualSource = true;
             add("coverage", "plain coverage in glyph pages among the glyphs (QuadInstance::SetCoverage: SVG icons with the text), Alpha8 and sub-pixel "
                             "pages, light and dark ink, translucent, in an edge fade and a glow layer",
-                &CoverageScene);
+                &CoverageScene).checkQuadUv = true;
             Scene& coverageImage = add("coverage_image", "the coverage scene with images of that coverage (white texels, its alpha) in place of the quads: "
                                                          "the same pixels",
                                        &CoverageImageScene);

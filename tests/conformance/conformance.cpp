@@ -365,6 +365,53 @@ namespace
         return Result::Pass;
     }
 
+    // Compare the first and last texels across the 12-bit packing boundary. The normal geometry
+    // and glyph scenes use subrectangles, so none of them alone catches a 4096-wide span wrapping to zero.
+    Result CheckQuadUv(rhi::Device& dev, rhi::Texture target, const Scene& scene, std::string& detail)
+    {
+        SceneFrame f;
+        f.data.displaySize = Vec2((float)scene.width, (float)scene.height);
+        const std::uint8_t rgb[] = {255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255, 255, 255, 0, 255};
+        const std::uint8_t alpha[] = {0, 255};
+        const TextureId image = f.textures.Create({TextureFormat::RGBA8, 2, 2}, rgb);
+        const TextureId mask = f.textures.Create({TextureFormat::Alpha8, 2, 1}, alpha);
+        DrawList& dl = f.NewList();
+        dl.AddRectFilled(Rect(0, 0, 192, 128), 0xFFFFFFFFu);
+        for (int row = 0; row < 2; ++row)
+        {
+            const float y = (float)row * 64;
+            const Vec2 uv(row ? 1.0f : 4095.0f / 4096.0f, 1.0f);
+            dl.AddQuad(image, Rect(0, y, 64, y + 64), {}, uv, 0xFFFFFFFFu);
+            dl.AddQuad(mask, Rect(64, y, 128, y + 64), {}, uv, 0xFF000000u);
+            dl.AddCoverageQuad(mask, Rect(128, y, 192, y + 64), {}, uv, 0xFF000000u);
+        }
+        render::Renderer renderer(dev);
+        testkit::Image pixels(192, 128);
+        if (!ClearTarget(dev, target) || !renderer.Render(f.data, &f.textures, target) ||
+            !dev.ReadPixels(target, {0, 0, 192, 128}, pixels.rgba) || pixels.rgba.size() != 192 * 128 * 4)
+        {
+            detail = "quad UV check: render or readback failed";
+            return Result::Fail;
+        }
+        for (int y : {0, 64})
+        {
+            for (int i = 0; i < 4; ++i)
+                if (std::memcmp(pixels.At(8 + (i % 2) * 48, y + 8 + (i / 2) * 48), rgb + 4 * i, 3) != 0)
+                {
+                    detail = "quad UV check: image corner mismatch at row " + std::to_string(y / 64);
+                    return Result::Fail;
+                }
+            for (int x : {64, 128})
+                if (pixels.At(x + 8, y + 32)[0] < 254 || pixels.At(x + 56, y + 32)[0] > 1)
+                {
+                    detail = "quad UV check: incorrect coverage at column " + std::to_string(x / 64);
+                    return Result::Fail;
+                }
+        }
+        detail += ", full UV images and coverage match";
+        return Result::Pass;
+    }
+
     Result RenderAndCheck(const Options& o, const rhi::BackendInfo& backend, const Scene& scene, rhi::HeadlessDevice& h, std::string& detail)
     {
         rhi::Device& dev = *h.device;
@@ -458,6 +505,8 @@ namespace
         }
         adapter = h.adapter;
         Result r = RenderAndCheck(o, backend, scene, h, detail);
+        if (r == Result::Pass && scene.checkQuadUv && h.device->GetCaps().readback)
+            r = CheckQuadUv(*h.device, h.target, scene, detail);
         if (r == Result::Pass && scene.checkGlassUpdate && h.device->GetCaps().readback)
         {
             r = CheckGlassUpdate(*h.device, h.target, scene, detail);

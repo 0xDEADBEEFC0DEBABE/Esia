@@ -48,6 +48,7 @@ namespace esia::conformance
         // Partial copies at matching coordinates and at an offset, including resolves and untouched pixels.
         bool checkCopy = false;
         bool checkGlassUpdate = false;        // read back a glass card over an image updated in place
+        bool checkQuadUv = false;             // full and nearly full UVs on images and coverage quads
         const char* golden = nullptr;          // golden image name when shared with another scene (default: name)
         // Plain shapes as FX instances and polylines as geometry (PainterEnv::quadShapes off), against the golden of the
         // scene that draws them as quads: both ways give the same pixels
