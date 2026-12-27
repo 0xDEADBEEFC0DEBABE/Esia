@@ -108,6 +108,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Test shader staging and read-only checks
+        run: python3 -B tools/shaders/test_build_shaders.py -v
       - name: Install glslang, SPIRV-Tools, SPIRV-Cross
         run: |
           sudo apt-get update

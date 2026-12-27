@@ -34,6 +34,7 @@ spirv-cross; macOS: brew install glslang spirv-tools spirv-cross).
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import shutil
@@ -230,11 +231,9 @@ def blob_symbol(fmt, prog, stage):
 
 
 def write_files(fmt, entries, out_dir):
-    """entries: list of (program index, stage, entry, bytes or text, is_text, bindings). Replaces the format's directory."""
+    """Write one format to a new directory inside the private staging area."""
     d = os.path.join(out_dir, fmt)
-    if os.path.isdir(d):
-        shutil.rmtree(d)
-    os.makedirs(d)
+    os.mkdir(d)
     for prog, stage, entry, data, text, binds in entries:
         mode = 'w' if text else 'wb'
         with open(os.path.join(d, blob_file(fmt, prog, stage)), mode, newline='\n' if text else None) as f:
@@ -251,19 +250,34 @@ def read_existing(fmt, out_dir):
         for st, entry in ((0, vs), (1, ps)):
             path = os.path.join(d, blob_file(fmt, pi, st))
             if os.path.exists(path):
-                res.append((pi, st, entry, open(path, 'rb').read(), False, []))
+                res.append((pi, st, entry, Path(path).read_bytes(), False, []))
     return res
 
 
-def install(stage, out_dir):
-    """Moves a complete run from `stage` into `out_dir`: every format directory, then the table."""
+def install(staging_dir, out_dir):
+    """Publish only the generated files, then the table. Other files in the output tree belong to the caller."""
+    os.makedirs(out_dir, exist_ok=True)
     for fmt, _ in FORMATS:
-        src, dst = os.path.join(stage, fmt), os.path.join(out_dir, fmt)
-        if os.path.isdir(dst):
-            shutil.rmtree(dst)
+        src, dst = os.path.join(staging_dir, fmt), os.path.join(out_dir, fmt)
         if os.path.isdir(src):
-            shutil.move(src, dst)
-    shutil.move(os.path.join(stage, 'esia_shader_table.cpp'), os.path.join(out_dir, 'esia_shader_table.cpp'))
+            os.makedirs(dst, exist_ok=True)
+            for name in os.listdir(src):
+                shutil.copyfile(os.path.join(src, name), os.path.join(dst, name))
+    shutil.copyfile(os.path.join(staging_dir, 'esia_shader_table.cpp'), os.path.join(out_dir, 'esia_shader_table.cpp'))
+
+
+def check(staging_dir, out_dir):
+    """Compare directly with staged files. Never create, install or remove anything in the reference tree."""
+    bad = []
+    for path in Path(staging_dir).rglob('*'):
+        if path.is_file():
+            rel = path.relative_to(staging_dir)
+            ref = Path(out_dir) / rel
+            if not ref.is_file() or ref.read_bytes() != path.read_bytes():
+                bad.append(str(rel))
+    if bad:
+        sys.exit('generated shaders are out of date: %s (run tools/shaders/build_shaders.py)' % ', '.join(sorted(bad)))
+    print('generated shaders are up to date')
 
 
 def write_table(produced, out_dir):
@@ -319,9 +333,9 @@ def main():
     fxc = tool('fxc', args.fxc) if args.fxc else None
     dxc = tool('dxc', args.dxc) if args.dxc else None
 
-    out_dir = tempfile.mkdtemp() if args.check else args.out
-    os.makedirs(out_dir, exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as stage:
+    with tempfile.TemporaryDirectory() as tmp:
+        staging_dir = os.path.join(tmp, 'generated')
+        os.mkdir(staging_dir)
         produced = {f: [] for f, _ in FORMATS}
         spv_cache = {}
         for pi, (prog, file, vs, ps) in enumerate(PROGRAMS):
@@ -350,30 +364,18 @@ def main():
                                                      False, []))
                 if dxc:
                     produced['dxil'].append((pi, st, entry, compile_dxc(dxc, file, entry, stage, tmp), False, []))
-        # everything goes to `stage` first and into place only when every format succeeded: a failing tool or
-        # format leaves the checked-in library as it was, never half rewritten
+        # Finish every format in the private directory before touching the output.
         for fmt, storage in FORMATS:
             if not produced[fmt]:
                 produced[fmt] = read_existing(fmt, args.out)
             if produced[fmt]:
-                write_files(fmt, produced[fmt], stage)
-        write_table(produced, stage)
-        install(stage, out_dir)
-
-    if args.check:
-        bad = []
-        for dirpath, _, files in os.walk(out_dir):
-            for name in files:
-                rel = os.path.relpath(os.path.join(dirpath, name), out_dir)
-                ref = os.path.join(args.out, rel)
-                if not os.path.exists(ref) or open(ref, 'rb').read() != open(os.path.join(dirpath, name), 'rb').read():
-                    bad.append(rel)
-        shutil.rmtree(out_dir)
-        if bad:
-            sys.exit('generated shaders are out of date: %s (run tools/shaders/build_shaders.py)' % ', '.join(sorted(bad)))
-        print('generated shaders are up to date')
-    else:
-        print('wrote %s' % out_dir)
+                write_files(fmt, produced[fmt], staging_dir)
+        write_table(produced, staging_dir)
+        if args.check:
+            check(staging_dir, args.out)
+        else:
+            install(staging_dir, args.out)
+            print('wrote %s' % args.out)
 
 
 if __name__ == '__main__':

@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Test shader staging and read-only checks
+        run: python3 -B tools/shaders/test_build_shaders.py -v
       # the same packages as linux.yml's shader library check
       - name: Install glslang, SPIRV-Tools, SPIRV-Cross
         run: |

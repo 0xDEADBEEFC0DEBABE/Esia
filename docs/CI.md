@@ -20,6 +20,11 @@ Both Windows presets build with `ESIA_DOTNET_TESTS=ON` and require `esia_csharp_
 C and C# drawing results. The Linux workflow runs the report tests, also runnable locally with
 `python3 -B .github/scripts/test_ctest_report.py`.
 
+Both shader jobs run `python3 -B tools/shaders/test_build_shaders.py -v` before invoking the compiler tools.
+The generator stages its outputs under a private temporary directory. `--check` only reads the reference
+files. Normal generation replaces individual shader files and writes the table last. If a shader is retired,
+remove its obsolete blobs explicitly when updating the library.
+
 * [1. Jobs](#1-jobs)
 * [2. What CI proves and what it does not](#2-what-ci-proves-and-what-it-does-not)
 * [3. Reproducing a job locally](#3-reproducing-a-job-locally)
