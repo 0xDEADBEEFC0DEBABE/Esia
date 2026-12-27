@@ -1092,6 +1092,44 @@ ESIA_TEST(Renderer, VariantsCompilingInTheBackgroundDrawWithAReadyPipeline)
     ESIA_CHECK(Lines(dev, "features=0x1 background") == 1 && Lines(dev, "pipeline #" + std::to_string(variant)) == 1);
 }
 
+ESIA_TEST(Renderer, TargetChangesInvalidateIncompatibleCaptures)
+{
+    for (int mode : {0, 1, 2})
+    {
+        Setup s;
+        TextureDesc d;
+        d.width = 400;
+        d.height = 300;
+        d.usage = TextureUsage_RenderTarget | TextureUsage_Sampled;
+        const Texture sampleOnly = s.dev.CreateTexture(d, nullptr, 0);
+        d.usage = TextureUsage_RenderTarget | TextureUsage_CopySrc;
+        const Texture copyOnly = s.dev.CreateTexture(d, nullptr, 0);
+        DrawList dl = MakeList();
+        GlassScene(dl, 0);
+        const DrawData dd = Data({&dl});
+        Renderer r(s.dev);
+        RenderParams params;
+        params.targetStatic = mode == 1;
+        params.backdropReuseFrames = mode == 2 ? 3 : 0;
+        ESIA_CHECK(r.Render(dd, nullptr, s.target, params));
+        const std::uint32_t full = IdIn(s.dev, "backdrop-copy"), half = IdIn(s.dev, "pyramid-1");
+        ESIA_CHECK(full && half && full != half);
+        for (Texture target : {sampleOnly, s.target, copyOnly, sampleOnly, copyOnly, s.target})
+        {
+            s.dev.ClearLog();
+            ESIA_CHECK(r.Render(dd, nullptr, target, params));
+            ESIA_CHECK(r.Stats().reusedCaptures == 0 && r.Stats().backdropCaptures == 1);
+            ESIA_CHECK(r.Stats().directCaptures == (target == sampleOnly ? 1 : 0));
+            ESIA_CHECK(Lines(s.dev, "texture t1 #" + std::to_string(target == sampleOnly ? half : full)) >= 1);
+            ESIA_CHECK(NoErrors(s.dev));
+            // With the new path established, normal reuse still works.
+            ESIA_CHECK(r.Render(dd, nullptr, target, params));
+            ESIA_CHECK(r.Stats().reusedCaptures == (mode ? 1 : 0));
+            ESIA_CHECK(NoErrors(s.dev));
+        }
+    }
+}
+
 ESIA_TEST(Renderer, TargetsThatCannotBeCopied)
 {
     {

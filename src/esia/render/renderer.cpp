@@ -120,6 +120,7 @@ namespace esia::render
         };
         static constexpr std::size_t kMaxKept = 64;
         std::vector<KeptCapture> kept;
+        bool keptCanCopy = false, keptCanRead = false;
         bool reuseExact = false;
         int reuseFrames = 0;
         float light[3] = {0, 0, 0};   // RenderParams::light in the Draw constants (gDrawInfo.yzw, esia_fx.hlsl)
@@ -173,10 +174,7 @@ namespace esia::render
 
         void ReleaseSurfaces()
         {
-            for (KeptCapture& k : kept)   // the captures they held are gone
-                for (rhi::Texture& t : k.cache)
-                    Release(t);
-            kept.clear();
+            ReleaseKept();
             Release(copy);
             for (rhi::Texture& l : levels)
                 Release(l);
@@ -211,6 +209,14 @@ namespace esia::render
 
         rhi::Format LayerFormat() const { return caps.floatRenderTargets ? rhi::Format::RGBA16_FLOAT : rhi::Format::RGBA8_UNORM; }
 
+        // These copies are sampled with the same UVs as a render target. On GL that requires
+        // bottom-up storage from creation, including any rows left untouched by a partial copy.
+        std::uint32_t TargetCopyUsage() const
+        {
+            return rhi::TextureUsage_Sampled | rhi::TextureUsage_CopyDst |
+                   (caps.framebufferOriginBottomLeft ? rhi::TextureUsage_RenderTarget : 0u);
+        }
+
         rhi::Texture MakeTexture(int w, int h, rhi::Format f, std::uint32_t usage, const char* name, const void* data = nullptr)
         {
             rhi::TextureDesc d;
@@ -238,7 +244,7 @@ namespace esia::render
                 // zeroed: glass past the capture budget or a user effect may read where no capture copied yet
                 const rhi::Format f = rhi::RawFormat(targetDesc.format);
                 const std::vector<std::uint8_t> zeros((std::size_t)W * (std::size_t)H * (std::size_t)rhi::BytesPerPixel(f), 0);
-                ok = (bool)(copy = MakeTexture(W, H, f, rhi::TextureUsage_Sampled | rhi::TextureUsage_CopyDst | rhi::TextureUsage_CopySrc, "backdrop-copy",
+                ok = (bool)(copy = MakeTexture(W, H, f, TargetCopyUsage() | rhi::TextureUsage_CopySrc, "backdrop-copy",
                                                zeros.data()));
             }
             // copied from and to as well: captures kept aside for temporal reuse
@@ -581,7 +587,7 @@ namespace esia::render
                         Release(hostCopy);
                 }
                 if (!hostCopy)
-                    hostCopy = MakeTexture(W, H, f, rhi::TextureUsage_Sampled | rhi::TextureUsage_CopyDst, "hdr-target-copy");
+                    hostCopy = MakeTexture(W, H, f, TargetCopyUsage(), "hdr-target-copy");
                 if (!hostCopy)
                     return;
                 dev.CopyTexture(hostCopy, r.x0, r.y0, host, r);
@@ -799,8 +805,9 @@ namespace esia::render
         // that cannot be copied has no full-resolution level: level 1 stands in for it (blurrier, but valid).
         void BindBackdrop()
         {
-            const bool substitute = backdrop && !canCopy && levels[1];
-            BindTexture(rhi::kSlotBackdrop0, copy ? copy : (substitute ? levels[1] : white));
+            // A previous target may have allocated a copy that this target cannot refresh.
+            const rhi::Texture level0 = canCopy ? copy : (backdrop ? levels[1] : rhi::Texture{});
+            BindTexture(rhi::kSlotBackdrop0, level0 ? level0 : white);
             for (int l = 1; l < kBackdropLevels; ++l)
                 BindTexture(rhi::kSlotBackdrop0 + l, levels[l] ? levels[l] : white);
         }
@@ -923,18 +930,29 @@ namespace esia::render
             return canCopy && !want0.Empty() ? AlignCopyRegion(want0, W, H) : PxRect{};
         }
 
+        // A sample-only target supplies even clear glass through the first pyramid level.
+        int CaptureLevels(int requested) const { return canCopy ? requested : std::max(requested, 1); }
+
         // Before the frame's passes (textures are made then, rhi.hpp): a kept capture for every capture of the plan, a
         // copy aside for those whose content is the one they hold - or for every one, where captures serve frames
         // whatever changed - and the kept captures the frame no longer has released.
         void PrepareKept()
         {
-            for (KeptCapture& k : kept)
-                k.planned = k.done = false;
             if (!plan.keyCaptures || !backdrop)
             {
                 ReleaseKept();
                 return;
             }
+            // The copy and the pyramid cover different regions on the direct and copied paths.
+            // A matching shape or content key cannot make these representations interchangeable.
+            if (keptCanCopy != canCopy || keptCanRead != canRead)
+            {
+                ReleaseKept();
+                keptCanCopy = canCopy;
+                keptCanRead = canRead;
+            }
+            for (KeptCapture& k : kept)
+                k.planned = k.done = false;
             for (const RenderOp& op : plan.ops)
             {
                 if (op.type != RenderOp::FxBatch || op.captureRegion.Empty())
@@ -952,7 +970,7 @@ namespace esia::render
                 if (!stable || k->cache[1] || k->cache[0])
                     continue;
                 const PxRect region = AlignCaptureRegion(op.captureRegion, W, H);
-                for (int l = 1; l <= std::min(op.captureLevels, kBackdropLevels - 1); ++l)
+                for (int l = 1; l <= std::min(CaptureLevels(op.captureLevels), kBackdropLevels - 1); ++l)
                 {
                     const PxRect r = LevelRegion(region, l);
                     if (!r.Empty())
@@ -1028,7 +1046,7 @@ namespace esia::render
             k->wrote = region;
             k->read = op.captureRegion;
             k->level0 = level0;
-            k->levels = op.captureLevels;
+            k->levels = CaptureLevels(op.captureLevels);
             k->age = 0;
             k->intact = true;
             k->done = true;
@@ -1063,7 +1081,7 @@ namespace esia::render
                     dev.CopyTexture(copy, (int)r0.x0, (int)r0.y0, target, rhi::IRect{(int)r0.x0, (int)r0.y0, (int)r0.x1, (int)r0.y1});
                 else
                     ++stats.directCaptures;
-                BuildPyramid(target, region, canCopy ? count : std::max(count, 1));
+                BuildPyramid(target, region, CaptureLevels(count));
                 return r0;
             }
             dev.CopyTexture(copy, (int)region.x0, (int)region.y0, target, rhi::IRect{(int)region.x0, (int)region.y0, (int)region.x1, (int)region.y1});
