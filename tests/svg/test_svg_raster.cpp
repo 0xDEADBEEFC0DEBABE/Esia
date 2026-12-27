@@ -433,6 +433,27 @@ ESIA_TEST(SvgPaint, NestedOverflowClipsTheViewport)
         }
 }
 
+ESIA_TEST(SvgCoverage, NestedFractionalViewportCutsGeometryOnce)
+{
+    const auto draw = [](const std::string& body, const std::string& transform) {
+        return Raster("<svg width='32' height='20'><g transform='" + transform + "'>" + body + "</g></svg>", 32, 20);
+    };
+    const std::string start = "<svg x='8.5' y='3.25' width='8' height='8'>";
+    const std::string exact = "<rect width='8' height='8'/>";
+    const std::string padded = "<rect x='-2' y='-2' width='12' height='12'/>";
+    for (const char* transform : {"", "translate(25 0) scale(-1 1)", "matrix(1 .25 -.5 1 4 0)"})
+    {
+        const auto ref = draw("<rect x='8.5' y='3.25' width='8' height='8'/>", transform);
+        ESIA_CHECK(draw(start + exact + "</svg>", transform).pixels == ref.pixels);
+        ESIA_CHECK(draw(start + padded + "</svg>", transform).pixels == ref.pixels);
+        ESIA_CHECK(draw(start + "<svg width='8' height='8'>" + padded + "</svg></svg>", transform).pixels == ref.pixels);
+        ESIA_CHECK(draw(start + "<path d='M4 -4v16' stroke='black' stroke-width='12'/></svg>", transform).pixels == ref.pixels);
+        const auto outside = draw(start + "<rect x='-3.2' width='3' height='8'/></svg>", transform);
+        for (std::size_t i = 3; i < outside.pixels.size(); i += 4)
+            ESIA_CHECK(outside.pixels[i] == 0);
+    }
+}
+
 ESIA_TEST(SvgPaint, ViewportClipPrecedesViewBoxFitting)
 {
     // A square viewBox fitted with slice extends above and below the rectangular viewport.

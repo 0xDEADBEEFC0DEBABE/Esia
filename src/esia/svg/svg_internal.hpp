@@ -95,6 +95,12 @@ namespace esia::svg::detail
     };
 
     // ------------------------------------------------------------------ the drawing
+    struct ViewportClip
+    {
+        Affine transform;   // the viewport's unit square in root coordinates
+        std::int32_t parent = -1;
+    };
+
     struct Shape
     {
         std::uint32_t path = 0;
@@ -102,6 +108,7 @@ namespace esia::svg::detail
         Paint fill, stroke;
         float fillOpacity = 1.0f, strokeOpacity = 1.0f;   // with the opacity folded into them
         std::int32_t strokeStyle = -1;
+        std::int32_t viewport = -1;
         std::int32_t clip = -1;     // a clip path on this shape's coverage (one paint: no layer needed)
         bool evenOdd = false;
         bool strokeFirst = false;   // paint-order: the stroke under the fill
@@ -146,6 +153,7 @@ namespace esia::svg::detail
         std::vector<Gradient> gradients;
         std::vector<StrokeStyle> strokes;
         std::vector<Clip> clips;
+        std::vector<ViewportClip> viewports;
         std::vector<Layer> layers;
         std::vector<Op> ops;
         bool usesCurrent = false;   // currentColor paints something

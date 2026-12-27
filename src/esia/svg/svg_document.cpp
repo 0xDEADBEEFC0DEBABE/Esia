@@ -1081,7 +1081,6 @@ namespace esia::svg::detail
                 std::uint32_t layer = 0;
                 bool layered = false;
                 std::int32_t clipElement = -1;
-                std::int32_t viewportClip = -1;
                 float opacity = 1.0f;
             };
 
@@ -1140,7 +1139,7 @@ namespace esia::svg::detail
             std::unordered_map<ViewportKey, std::int32_t, ViewportHash> gradients_, paths_;
             std::unordered_map<ViewportKey, Style, ViewportHash> treeStyles_;
             std::vector<std::int32_t> useStack_, clipStack_;
-            std::int32_t unitRect_ = -1;
+            std::int32_t viewport_ = -1;
             struct Weighted
             {
                 std::string_view prop, value;
@@ -1270,7 +1269,7 @@ namespace esia::svg::detail
             g.clipElement = s.clipPath.empty() ? -1 : ClipElement(s.clipPath);
             g.opacity = s.opacity;
             g.begin = t_.ops.size();
-            g.layered = s.opacity < 1.0f || g.clipElement >= 0 || g.viewportClip >= 0;
+            g.layered = s.opacity < 1.0f || g.clipElement >= 0;
             if (g.layered)
             {
                 g.layer = (std::uint32_t)t_.layers.size();
@@ -1338,14 +1337,8 @@ namespace esia::svg::detail
                     t_.ops.resize(g.begin);   // clipped away
                     return;
                 }
+                t_.layers[g.layer].clip = clip;
             }
-            if (g.viewportClip >= 0)
-            {
-                // The viewport rectangle and an explicit clip-path both apply.
-                t_.clips[(std::size_t)g.viewportClip].clip = clip;
-                clip = g.viewportClip;
-            }
-            t_.layers[g.layer].clip = clip;
             // one shape with one paint: its opacity and clip instead of a layer
             if (t_.ops.size() == g.begin + 2 && t_.ops[g.begin + 1].kind == OpKind::Shape)
             {
@@ -1376,24 +1369,15 @@ namespace esia::svg::detail
         // and any author clip-path use the inner coordinate system, which can extend beyond the view.
         void Builder::ViewportNode(std::int32_t e, const Style& s, const Affine& origin, float w, float h)
         {
-            if (!(w > 0 && h > 0 && s.opacity > 0))
-                return;
             Group group;
+            if (!(w > 0 && h > 0) || !OpenGroup(s, group))
+                return;
+            const std::int32_t parent = viewport_;
             if (s.clipOverflow)
             {
-                if (unitRect_ < 0)
-                {
-                    unitRect_ = (std::int32_t)t_.paths.size();
-                    PathData& rect = t_.paths.emplace_back();
-                    AddRect(rect, 0, 0, 1, 1, 0, 0);
-                    ComputeBounds(rect);
-                }
-                group.viewportClip = (std::int32_t)t_.clips.size();
-                Clip& clip = t_.clips.emplace_back();
-                clip.items.push_back({(std::uint32_t)unitRect_, origin * Affine{w, 0, 0, h, 0, 0}, false});
+                viewport_ = (std::int32_t)t_.viewports.size();
+                t_.viewports.push_back({origin * Affine::Scale(w, h), parent});
             }
-            if (!OpenGroup(s, group))
-                return;
             Rect vb;
             Viewport inner{w, h};
             Affine local = origin;
@@ -1403,6 +1387,7 @@ namespace esia::svg::detail
                 inner = {vb.Width(), vb.Height()};
             }
             Children(e, s, local, inner);
+            viewport_ = parent;
             CloseGroup(group, local, inner);
         }
 
@@ -1780,6 +1765,7 @@ namespace esia::svg::detail
             if (path < 0)
                 return;
             Shape sh;
+            sh.viewport = viewport_;
             sh.path = (std::uint32_t)path;
             sh.transform = ctm;
             sh.evenOdd = s.fillEvenOdd;
