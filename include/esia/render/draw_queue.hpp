@@ -71,6 +71,13 @@ namespace esia
         // ---- any thread: its own drawing
         DrawList& List();      // the calling thread's list (its batch begins here if none is open)
         Painter& Paint();      // a Painter over it, with DrawQueueDesc::env
+        // Read the calling thread's painter without starting or publishing a drawing batch. Between
+        // batches these use the queue defaults, identity transform and current frame's density.
+        float Alpha() const;
+        float ScaleFactor() const;
+        Vec2 Scaled(Vec2 point) const;
+        float SnapToPixel(float v) const;
+        Vec2 MeasureText(text::FontRef font, std::string_view text, float wrapWidth = 0.0f) const;
         void Commit();         // publishes the calling thread's batch now; its batches end only here from then on (a
                                // Commit before drawing only sets that)
         void Discard();        // drops the batch being drawn (nothing published)
@@ -119,7 +126,8 @@ namespace esia
         struct Producer;   // (one per drawing thread)
 
     private:
-        Producer* FindProducer(bool create);   // the calling thread's, registered on demand
+        Producer* FindProducer(bool create) const;   // the calling thread's, registered on demand
+        const Painter* OpenPainter() const;
         Producer& Mine();   // ... its batch begun
         void Done();        // an ImDrawList call ended: the automatic mode's pauses count from there
 

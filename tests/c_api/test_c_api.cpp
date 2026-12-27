@@ -567,6 +567,73 @@ ESIA_TEST(CApi, RendersAsCppDrawQueue)
     }
 }
 
+ESIA_TEST(CApi, QueuePainterQueriesKeepPublishedDrawing)
+{
+    CSide c;
+    ESIA_CHECK(c.Init());
+    esia_headless_desc hd;
+    esia_headless_desc_init(&hd);
+    hd.width = hd.height = 64;
+    esia_target target = 0;
+    esia_device* device = esia_device_create_headless("null", &hd, &target);
+    ESIA_CHECK(device != nullptr);
+    if (!device)
+        return;
+    esia_renderer* renderer = esia_renderer_create(device);
+    esia_draw_queue_desc desc;
+    esia_draw_queue_desc_init(&desc);
+    desc.text = c.text;
+    desc.env.alpha = 0.75f;
+    esia_draw_queue* queue = esia_draw_queue_create(&desc);
+    esia_painter* p = esia_draw_queue_painter(queue);
+    const auto clip = esia_rect_xywh(0, 0, 64, 64);
+    esia_draw_queue_set_frame(queue, clip, 2, 0);
+    auto check = [&](int draws) {
+        esia_frame f;
+        esia_frame_init(&f, nullptr, 0, 64, 64);
+        ESIA_CHECK(esia_renderer_render_queue(renderer, &f, queue, c.textures, target, nullptr) == ESIA_TRUE);
+        esia_render_stats stats{};
+        esia_renderer_stats(renderer, &stats);
+        ESIA_CHECK(stats.draw_calls == draws && esia_draw_queue_threads(queue) == draws);
+    };
+    auto draw = [&] {
+        esia_painter_fill_rect(p, esia_rect_xywh(1, 1, 32, 32), esia_rgba(1, 1, 1, 1), 0);
+        esia_draw_queue_commit(queue);
+        check(1);
+    };
+    draw();
+    ESIA_CHECK(esia_painter_alpha(p) == 0.75f);
+    check(1);
+    ESIA_CHECK(esia_painter_scale_factor(p) == 1);
+    check(1);
+    ESIA_CHECK(esia_painter_scaled(p, {3, 4}).x == 3);
+    check(1);
+    ESIA_CHECK(esia_painter_snap_to_pixel(p, 2.3f) == 2.5f);
+    check(1);
+    ESIA_CHECK(esia_painter_measure_text(p, c.assets.font, "Text", -1, 0).x > 0);
+    esia_draw_queue_commit(queue);
+    check(1);
+
+    esia_painter_set_alpha(p, 0.25f);
+    esia_painter_push_scale(p, {1, 1}, 2);
+    esia_draw_queue_set_frame(queue, clip, 1, 1);   // applies to the next batch
+    ESIA_CHECK(esia_painter_alpha(p) == 0.25f && esia_painter_scale_factor(p) == 2);
+    ESIA_CHECK(esia_painter_scaled(p, {3, 4}).x == 5 && esia_painter_snap_to_pixel(p, 2.3f) == 2.5f);
+    esia_painter_pop_scale(p);
+    esia_draw_queue_discard(queue);
+    ESIA_CHECK(esia_painter_alpha(p) == 0.75f && esia_painter_snap_to_pixel(p, 2.3f) == 2);
+    check(1);
+    esia_painter_set_alpha(p, 0.5f);   // a real, empty batch still replaces the drawing
+    esia_draw_queue_commit(queue);
+    check(0);
+    draw();
+    esia_draw_queue_clear(queue);
+    check(0);
+    esia_draw_queue_destroy(queue);
+    esia_renderer_destroy(renderer);
+    esia_device_destroy(device);
+}
+
 ESIA_TEST(CApi, QueuePainterServesEveryThread)
 {
     // One handle, taken once, for every thread and every batch: each call through it draws into the calling thread's

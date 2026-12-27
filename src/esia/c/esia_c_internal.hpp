@@ -39,7 +39,7 @@ struct esia_draw_list
 struct esia_painter
 {
     std::optional<esia::Painter> painter;
-    // a queue's painter (esia_draw_queue_painter): every call draws into the calling thread's batch of it, so the handle
+    // a queue's painter (esia_draw_queue_painter): drawing calls use the calling thread's batch, so the handle
     // stays good on every thread for as long as the queue - never a Painter its thread's last publish destroyed
     esia::DrawQueue* queue = nullptr;
 };

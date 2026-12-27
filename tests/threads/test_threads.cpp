@@ -520,6 +520,7 @@ ESIA_TEST(Threads, QueueDrawsOnAfterTheThreadReleasedItsText)
         queue.AddText(Vec2(4, 4), Col32(255, 255, 255), "first task");
         queue.Paint().Text(Vec2(4, 24), t.font, Color(1, 1, 1, 1), "first task, painter");
         t.system->ReleaseThread();   // the task is done: its text state goes
+        ESIA_CHECK(queue.MeasureText(t.font, "second task").x > 0);   // measurement cannot use the released worker
         queue.AddText(Vec2(4, 44), Col32(255, 255, 255), "second task \xE6\xB6\xB2");
         queue.Paint().Text(Vec2(4, 64), t.font, Color(1, 1, 1, 1), "second task, painter");
         queue.Commit();
@@ -667,6 +668,47 @@ ESIA_TEST(Threads, TextStressWhileTheAtlasStartsOver)
         th.join();
     std::printf("  %d frames composed while 4 threads drew\n", frames);
     ESIA_CHECK(frames > 10);
+}
+
+ESIA_TEST(Threads, DrawQueueQueriesFollowTheCallingThread)
+{
+    text::FreeTypeDesc desc;
+    desc.rendering = text::TextRendering::Crisp();
+    Text t(desc);
+    DrawQueue queue({t.system.get(), t.font});
+    const Rect clip(0, 0, 320, 240);
+    queue.SetFrame({clip, 1, 0});
+    queue.Commit();
+    queue.Paint().SetAlpha(0.25f);
+    std::thread worker([&] {
+        // A read on another thread uses the default painter, then tracks that thread's open batch.
+        ESIA_CHECK(queue.Alpha() == 1);
+        for (float scale : {1.0f, 1.5f, 2.0f})
+        {
+            queue.SetFrame({clip, scale, 1});
+            const Vec2 size = queue.MeasureText(t.font, "Width");
+            const auto epoch = ThreadBatchEpoch();
+            ESIA_CHECK(size.x > 0 && queue.MeasureText(t.font, "Width") == size && ThreadBatchEpoch() == epoch);
+            queue.Commit();   // no drawing to publish
+            const auto actual = queue.Paint().Text(Vec2(), t.font, Color::Black(), "Width");
+            ESIA_CHECK(size == actual && ThreadBatchEpoch() == epoch);
+            queue.Paint().SetAlpha(0.5f);
+            queue.Paint().PushScale(Vec2(1, 1), 2);
+            DrawQueue more[5];
+            for (auto& other : more)
+                other.Commit();   // displace the current queue from the producer cache
+            ESIA_CHECK(queue.Alpha() == 0.5f && queue.ScaleFactor() == 2);
+            ESIA_CHECK(queue.Scaled(Vec2(3, 4)) == Vec2(5, 7));
+            queue.Paint().PopScale();
+            queue.Discard();
+        }
+        queue.ReleaseThread();
+    });
+    worker.join();
+    ESIA_CHECK(queue.Alpha() == 0.25f && queue.ScaleFactor() == 1);
+    ESIA_CHECK(queue.SnapToPixel(2.3f) == 2);   // the calling thread still has its first frame
+    queue.Discard();
+    ESIA_CHECK(queue.SnapToPixel(2.3f) == 2.5f);
 }
 
 ESIA_TEST(Threads, DrawQueueSurvivesProducerCacheEviction)

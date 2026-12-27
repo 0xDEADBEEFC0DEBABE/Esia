@@ -78,8 +78,14 @@ esia_draw_queue_destroy(queue);
 
 `esia_draw_queue_set_order` (the calling thread's place), `esia_draw_queue_discard`, `esia_draw_queue_clear`,
 `esia_draw_queue_release_thread`, `esia_draw_queue_set_frame` and `max_age` take over what is automatic. The painter
-`esia_draw_queue_painter` returns is the queue's: each call through it draws into the calling thread's batch, so one
-handle serves every thread for as long as the queue (keep it); destroying it does nothing, resetting it is refused.
+`esia_draw_queue_painter` returns belongs to the queue. One handle serves every thread for the lifetime of the queue.
+Destroying the handle does nothing and resetting it is refused.
+
+Draws and state changes start the calling thread's batch. The read-only queries `esia_painter_alpha`,
+`esia_painter_scale_factor`, `esia_painter_scaled`, `esia_painter_snap_to_pixel` and `esia_painter_measure_text`
+also work between batches. They use the queue defaults and frame density when idle and the thread's active
+state while drawing. They never publish an empty batch or remove a previous drawing. This also applies to
+the corresponding C# queries on `queue.Paint()`. Use `esia_draw_queue_clear` to take down a drawing explicitly.
 
 ## A frame
 

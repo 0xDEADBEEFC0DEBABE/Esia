@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -69,6 +70,12 @@ namespace esia
         std::vector<Producer*> sorted;
         std::vector<const DrawList*> lists;
         std::vector<std::unique_ptr<Producer>> dropped;
+
+        DrawQueueFrame Frame() const
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return frame;
+        }
     };
 
     namespace
@@ -88,6 +95,21 @@ namespace esia
         // those.
         thread_local std::uint64_t tQueueBatch = 0;    // ThreadBatchEpoch of the batch queues began last (0: none)
         thread_local std::uint64_t tQueueFrames = 0;   // how many they began
+
+        // Measurement can prepare a text frame before the first draw. It owns no DrawList or pins of
+        // a queue producer. A subsequent draw can use this frame if the queue, density and time agree.
+        struct MeasuredFrame
+        {
+            std::uint64_t serial = 0, epoch = 0;
+            text::RasterParams params;
+
+            bool Active() const { return serial && InThreadBatch() && epoch == ThreadBatchEpoch(); }
+            bool Matches(std::uint64_t queue, const DrawQueueFrame& f) const
+            {
+                return serial == queue && Active() && params.pixelsPerUnit == f.pixelsPerUnit && params.time == f.time;
+            }
+        };
+        thread_local MeasuredFrame tMeasured;
 
         DrawQueue::Producer* Cached(std::uint64_t serial)
         {
@@ -159,7 +181,7 @@ namespace esia
         }
     }
 
-    DrawQueue::Producer* DrawQueue::FindProducer(bool create)
+    DrawQueue::Producer* DrawQueue::FindProducer(bool create) const
     {
         Impl& m = *impl_;
         if (Producer* p = Cached(m.serial))
@@ -220,11 +242,7 @@ namespace esia
         }
         if (!p->open)
         {
-            DrawQueueFrame f;
-            {
-                std::lock_guard<std::mutex> lock(m.mutex);
-                f = m.frame;
-            }
+            const DrawQueueFrame f = m.Frame();
             // the write list is free: Commit swapped it out of `ready` (never drawn), or Compose let it go - its pins go
             p->leases[p->write].Release();
             DrawList& list = p->lists[p->write];
@@ -232,12 +250,13 @@ namespace esia
             // The thread's batch: its own (the render thread's frame), or one the queues begin - where none is open, or
             // where this list's last one is still the latest they began (a new burst). The text system's NewFrame begins
             // it with the frame's density and clock.
-            if (!InThreadBatch() || (ThreadBatchEpoch() == tQueueBatch && p->frames == tQueueFrames))
+            if (!InThreadBatch() || tMeasured.Active() || (ThreadBatchEpoch() == tQueueBatch && p->frames == tQueueFrames))
             {
-                if (m.desc.text)
-                    m.desc.text->NewFrame({f.pixelsPerUnit, f.time});
-                else
+                if (!m.desc.text)
                     BeginThreadBatch();
+                else if (!tMeasured.Matches(m.serial, f))
+                    m.desc.text->NewFrame({f.pixelsPerUnit, f.time});
+                tMeasured = {};
                 tQueueBatch = ThreadBatchEpoch();
                 ++tQueueFrames;
             }
@@ -273,6 +292,62 @@ namespace esia
     }
 
     Painter& DrawQueue::Paint() { return *Mine().painter; }
+
+    const Painter* DrawQueue::OpenPainter() const
+    {
+        const Producer* p = FindProducer(false);
+        return p && p->open ? &*p->painter : nullptr;
+    }
+
+    float DrawQueue::Alpha() const
+    {
+        const Painter* p = OpenPainter();
+        return p ? p->Alpha() : impl_->desc.env.alpha;
+    }
+
+    float DrawQueue::ScaleFactor() const
+    {
+        const Painter* p = OpenPainter();
+        return p ? p->ScaleFactor() : 1.0f;
+    }
+
+    Vec2 DrawQueue::Scaled(Vec2 point) const
+    {
+        const Painter* p = OpenPainter();
+        return p ? p->Scaled(point) : point;
+    }
+
+    float DrawQueue::SnapToPixel(float v) const
+    {
+        if (const Painter* p = OpenPainter())
+            return p->SnapToPixel(v);
+        const float scale = impl_->Frame().pixelsPerUnit;
+        const float rs = scale > 0.0f ? scale : 1.0f;
+        return std::floor(v * rs + 0.5f) / rs;
+    }
+
+    Vec2 DrawQueue::MeasureText(text::FontRef font, std::string_view text, float wrapWidth) const
+    {
+        const Impl& m = *impl_;
+        if (!m.desc.text)
+            return {};
+        const Producer* p = FindProducer(false);
+        // Honour an existing application frame. Otherwise use the density the queue would have
+        // supplied to NewFrame, without creating a producer or running Mine's publication logic.
+        if ((!p || !p->open) && (!InThreadBatch() || tMeasured.Active() ||
+                                (ThreadBatchEpoch() == tQueueBatch && p && p->frames == tQueueFrames)))
+        {
+            const DrawQueueFrame f = m.Frame();
+            if (!tMeasured.Matches(m.serial, f))
+            {
+                const text::RasterParams params{f.pixelsPerUnit, f.time};
+                m.desc.text->NewFrame(params);
+                tMeasured = {m.serial, ThreadBatchEpoch(), params};
+            }
+        }
+        // The worker cached by an open Painter may have been released between tasks on this thread.
+        return m.desc.text->Measure(font, text, wrapWidth).size;
+    }
 
     void DrawQueue::Commit()
     {

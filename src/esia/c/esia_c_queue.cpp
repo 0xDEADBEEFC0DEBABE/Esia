@@ -51,7 +51,7 @@ ESIA_C_API esia_painter* esia_draw_queue_painter(esia_draw_queue* queue)
         SetError("esia_draw_queue_painter: no queue");
         return nullptr;
     }
-    return &queue->painter;   // (every call through it: the calling thread's batch, begun then if none is open)
+    return &queue->painter;   // shared handle, drawing state belongs to each calling thread
 }
 
 ESIA_C_API void esia_draw_queue_commit(esia_draw_queue* queue)

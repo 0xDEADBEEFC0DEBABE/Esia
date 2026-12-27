@@ -132,7 +132,7 @@ ESIA_C_API void esia_texture_destroy(esia_textures* textures, esia_texture_id te
 /* ---------------------------------------------------------------------------------------------------------- text */
 
 /* esia_text_measure / esia_painter_text flags */
-#define ESIA_TEXT_ELLIPSIS 1u     /* trim with "..." when wider than the wrap width (one line) */
+#define ESIA_TEXT_ELLIPSIS 1u     /* one line, with an ellipsis at the first hard break or width limit if it fits */
 #define ESIA_TEXT_ALIGN_CENTER 2u /* alignment of wrapped lines */
 #define ESIA_TEXT_ALIGN_RIGHT 4u
 #define ESIA_TEXT_PIXEL_SNAP 8u   /* the origin on the nearest pixel: labels that move every frame reuse their glyphs */
@@ -609,8 +609,9 @@ ESIA_C_API void esia_draw_queue_desc_init(esia_draw_queue_desc* desc);
 ESIA_C_API esia_draw_queue* esia_draw_queue_create(const esia_draw_queue_desc* desc);
 /* after every thread stopped drawing through it and the last render using it returned */
 ESIA_C_API void esia_draw_queue_destroy(esia_draw_queue* queue);
-/* the queue's painter (the whole Painter API): each call through it draws into the calling thread's batch. One handle for
- * every thread, good as long as the queue (keep it); the queue's, not the caller's to destroy or reset. Then publishing: */
+/* The queue owns one painter handle shared by all threads. Do not destroy or reset it. Draws and state changes
+ * start the calling thread's batch. Alpha, scale factor, scaled point, pixel snapping and text measurement
+ * only query the thread's state and leave the last published drawing in place. */
 ESIA_C_API esia_painter* esia_draw_queue_painter(esia_draw_queue* queue);
 ESIA_C_API void esia_draw_queue_commit(esia_draw_queue* queue);
 ESIA_C_API void esia_draw_queue_discard(esia_draw_queue* queue);         /* drops the batch being drawn */
