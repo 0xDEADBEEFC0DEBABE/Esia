@@ -6,6 +6,7 @@
 #include "d3d_util.hpp"
 #include "esia_test.hpp"
 #include "scenes.hpp"
+#include <dxgi1_4.h>
 #include <chrono>
 #include <memory>
 #include <thread>
@@ -16,10 +17,25 @@ void EsiaRegisterBackend_d3d12();
 using namespace esia;
 using esia::rhi::d3d::ComPtr;
 
+namespace
+{
+    bool CreateTestDevice(ComPtr<ID3D12Device>& device)
+    {
+        ComPtr<IDXGIAdapter> adapter;
+        if (rhi::d3d::UseWarpFromEnvironment())
+        {
+            ComPtr<IDXGIFactory4> factory;
+            if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))))
+                return false;
+        }
+        return SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+    }
+}
+
 ESIA_TEST(D3D12Host, HostCommandList)
 {
     ComPtr<ID3D12Device> device;
-    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
+    if (!CreateTestDevice(device))
     {
         std::printf("  skipped: no D3D12 device\n");
         return;
@@ -136,7 +152,9 @@ ESIA_TEST(D3D12Host, TwoTargetsPerHostFrame)
     ComPtr<ID3D12Fence> fence;
     D3D12_COMMAND_QUEUE_DESC qd = {};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    ESIA_CHECK(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))));
+    ESIA_CHECK(CreateTestDevice(device));
+    if (!device)
+        return;
     ESIA_CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
     for (auto& a : allocs)
         ESIA_CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a))));
@@ -237,7 +255,7 @@ namespace
 
         bool Init(int framesInFlight, int maxFramesInFlight, int hostFenceWaitMs)
         {
-            if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
+            if (!CreateTestDevice(device))
                 return false;
             D3D12_COMMAND_QUEUE_DESC qd = {};
             qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -346,6 +364,103 @@ namespace
         return renderer.Render(frame.data, &frame.textures, ref.target, conformance::RenderParamsOf(scene)) &&
                ref.device->ReadPixels(ref.target, rhi::IRect{0, 0, scene.width, scene.height}, want.rgba);
     }
+}
+
+// Resize a real flip swap chain before any frame, after rendering, and with retirement requested
+// before completion. The final iteration wraps another buffer after the resize to check continued use.
+ESIA_TEST(D3D12Host, ResizeAfterDestroyingWrappedBuffers)
+{
+    FencedHost h;
+    if (!h.Init(2, 4, 10000))
+    {
+        ESIA_CHECK(!rhi::d3d::UseWarpFromEnvironment());
+        std::printf("  skipped: no D3D12 device\n");
+        return;
+    }
+    struct Window
+    {
+        HWND handle = CreateWindowExW(0, L"STATIC", L"Esia resize test", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        ~Window() { if (handle) DestroyWindow(handle); }
+    } window;
+    ComPtr<IDXGIFactory2> factory;
+    ESIA_CHECK(window.handle && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));
+    if (!factory)
+        return;
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = sd.Height = 64;
+    sd.BufferCount = 2;
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<IDXGISwapChain1> chain;
+    ESIA_CHECK(SUCCEEDED(factory->CreateSwapChainForHwnd(h.queue.Get(), window.handle, &sd, nullptr, nullptr, &chain)));
+    if (!chain)
+        return;
+    const auto rtv = h.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    for (UINT i = 0; i < 5; ++i)
+    {
+        ComPtr<ID3D12Resource> buffer;
+        ESIA_CHECK(SUCCEEDED(chain->GetBuffer(0, IID_PPV_ARGS(&buffer))));
+        if (!buffer)
+            return;
+        h.device->CreateRenderTargetView(buffer.Get(), nullptr, rtv);
+        const auto target = rhi::d3d12::WrapRenderTarget(*h.dev, buffer.Get(), rtv, sd.Format, D3D12_RESOURCE_STATE_PRESENT);
+        ESIA_CHECK(target && h.dev->GetTextureDesc(target).width == (int)(64 + 16 * i));
+        if (!target)
+            return;
+        if (i)
+        {
+            const bool own = i == 1;
+            rhi::FrameDesc frame;
+            if (!own)
+            {
+                ESIA_CHECK(SUCCEEDED(h.list->Reset(h.allocs[i].Get(), nullptr)));
+                frame.nativeContext = h.list.Get();
+                if (i != 4)   // also cover an unfenced host list
+                {
+                    frame.nativeFence = h.fence.Get();
+                    frame.nativeFenceValue = i;
+                }
+            }
+            const bool begun = h.dev->BeginFrame(frame);
+            ESIA_CHECK(begun);
+            if (!begun)
+                return;
+            ESIA_CHECK(!rhi::d3d12::ReleaseDeferredAfterIdle(*h.dev));
+            rhi::PassDesc pass;
+            pass.target = target;
+            pass.load = rhi::LoadOp::Clear;
+            h.dev->BeginPass(pass);
+            h.dev->EndPass();
+            h.dev->EndFrame();
+            if (!own)
+            {
+                ESIA_CHECK(SUCCEEDED(h.list->Close()));
+                ID3D12CommandList* lists[] = {h.list.Get()};
+                h.queue->ExecuteCommandLists(1, lists);
+            }
+            if (i == 3)
+            {
+                // No signal yet, so cleanup must refuse to retire this host frame.
+                h.dev->DestroyTexture(target);
+                ESIA_CHECK(!rhi::d3d12::ReleaseDeferredAfterIdle(*h.dev));
+            }
+            ESIA_CHECK(SUCCEEDED(h.queue->Signal(h.fence.Get(), i)));
+            h.WaitFor(i);
+        }
+        if (i != 3)
+            h.dev->DestroyTexture(target);
+        if (i >= 3)
+            ESIA_CHECK(rhi::d3d12::ReleaseDeferredAfterIdle(*h.dev));
+        buffer.Reset();
+        const UINT size = 80 + i * 16;
+        const HRESULT result = chain->ResizeBuffers(2, size, size, sd.Format, 0);
+        ESIA_CHECK(SUCCEEDED(result));
+        if (FAILED(result))
+            return;
+    }
+    ESIA_CHECK(h.dev->ValidationErrors() == 0);
 }
 
 // The fence contract: frames the GPU has not run yet keep their slots. A gate on the queue holds back three frames of

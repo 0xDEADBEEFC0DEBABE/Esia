@@ -8,6 +8,159 @@
 using namespace esia;
 using esia::test::Harness;
 
+ESIA_TEST(Layout, GroupBaselineIsRelativeToScrolledContent)
+{
+    Harness h;
+    auto& c = h.ctx;
+    for (float offset : {0.0f, 12.0f, 13.0f, 37.0f})
+    {
+        h.Frame();
+        ChildOptions o;
+        o.size = {450, 200};
+        o.flags = ChildFlags_ScrollY;
+        c.SetNextScroll({0, offset});
+        c.BeginChild("panel", o);
+        const float y = c.CursorPos().y;
+        c.BeginGroup();
+        c.ItemSize({50, 20}, 12);
+        c.ItemSize({50, 20}, 8);
+        c.EndGroup();
+        c.SameLine();
+        ESIA_CHECK(c.LineBaseline() == 12 && c.AlignToLineBaseline(12) == 0 && c.CursorPos().y == y);
+        c.ItemSize({120, 400});
+        c.EndChild();
+        h.End();
+    }
+}
+
+ESIA_TEST(Layout, FillWidthMayUseZeroSpace)
+{
+    for (float reserve : {0.0f, 99.0f, 100.0f, 101.0f})
+    {
+        Harness h;
+        auto& c = h.ctx;
+        h.Frame();
+        ContainerOptions parent;
+        parent.size = {100, 100};
+        c.BeginContainer(1, parent);
+        ContainerOptions fill;
+        fill.fillWidth = true;
+        fill.size.x = -reserve;
+        c.BeginContainer(2, fill);
+        const float expected = std::max(0.0f, 100.0f - reserve);
+        ESIA_CHECK(c.ContentRegionAvail().x == expected);
+        c.ItemSize({64, 16});
+        ESIA_CHECK(c.EndContainer().Width() == expected);
+        c.BeginContainer(3);   // automatic width still fits the content
+        c.ItemSize({64, 16});
+        ESIA_CHECK(c.EndContainer().Width() == 64);
+        c.EndContainer();
+        h.End();
+    }
+}
+
+ESIA_TEST(Child, HitAndWheelReclipAfterParentScroll)
+{
+    for (bool expand : {true, false})
+    {
+        Harness h;
+        auto& c = h.ctx;
+        h.Move({40, expand ? 80.0f : 130.0f});
+        for (int frame = 0; frame < 4; ++frame)
+        {
+            if (frame == 3)
+                h.Wheel(0, -1);
+            h.Frame();
+            const auto under = h.Button("under", Rect(20, 10, 110, 180), 0, ItemFlags_Background);
+            ChildOptions child;
+            child.size = {200, 100};
+            child.flags = ChildFlags_ScrollY;
+            if (frame == 0)
+                c.SetNextScroll({0, expand ? 0.0f : 48.0f});
+            c.BeginChild("outer", child);
+            c.ItemSize({90, 42});   // inner begins at y=50 or y=2
+            const Id inner = c.GetId("inner");
+            c.BeginChild("inner", child);
+            const auto button = h.Button("row", Vec2(100, 350));
+            if (frame == 3)
+            {
+                ESIA_CHECK((c.HoveredChild() == inner) == expand);
+                ESIA_CHECK(c.Scroll().y == (expand ? 48 : 0));
+                ESIA_CHECK(button.hovered == expand);
+                ESIA_CHECK(under.hovered != expand);
+            }
+            c.EndChild();
+            c.ItemSize({70, 350});
+            if (frame == 2)
+                c.SetScrollY(expand ? 48.0f : 0.0f);
+            c.EndChild();
+            h.End();
+        }
+    }
+}
+
+ESIA_TEST(Layout, WheelUsesModifiersAtEachEvent)
+{
+    Harness h;
+    auto frame = [&] {
+        h.Frame();
+        h.Win("scroll", {0, 0}, {300, 300});
+        h.ctx.ItemSize({1000, 1000});
+        h.ctx.End();
+        h.End();
+        return h.ctx.FindWindowByName("scroll")->Scroll();
+    };
+    h.Move({50, 50});
+    h.KeyDown(Key::LeftShift, Mod_Shift);
+    frame();
+    h.Wheel(0, -1);
+    h.KeyUp(Key::LeftShift);
+    ESIA_CHECK(frame() == Vec2(48, 0));
+    ESIA_CHECK(h.ctx.Input().Wheel() == Vec2(0, -1) && h.ctx.Input().Mods() == 0);
+
+    // Opposite raw deltas cancel, but one was on the other axis when it happened.
+    h.Wheel(0, -1);
+    h.KeyDown(Key::LeftShift, Mod_Shift);
+    h.Wheel(0, 1);
+    ESIA_CHECK(frame() == Vec2(0, 48));
+    ESIA_CHECK(h.ctx.Input().Wheel() == Vec2() && h.ctx.Input().ScrollWheel() == Vec2(1, -1));
+    h.Wheel(-0.25f, -0.5f);
+    h.KeyUp(Key::LeftShift);
+    h.Wheel(0, -0.5f);
+    ESIA_CHECK(frame() == Vec2(36, 72));
+    ESIA_CHECK(h.ctx.Input().Wheel() == Vec2(-0.25f, -1));
+    ESIA_CHECK(frame() == Vec2(36, 72) && h.ctx.Input().ScrollWheel() == Vec2());
+}
+
+ESIA_TEST(Child, WheelUsesTheCurrentHit)
+{
+    for (bool entering : {true, false})
+    {
+        Harness h;
+        auto& c = h.ctx;
+        auto frame = [&] {
+            h.Frame();
+            ChildOptions o;
+            o.flags = ChildFlags_ScrollY;
+            o.size = {300, 300};
+            c.BeginChild("scroller", o);
+            const bool over = h.Button("plot", Vec2(130, 220), 0, ItemFlags_Wheel).hovered;
+            c.ItemSize({260, 1000});
+            const float y = c.Scroll().y;
+            c.EndChild();
+            h.End();
+            return std::pair{over, y};
+        };
+        h.Move({entering ? 210.0f : 50.0f, 70});
+        frame();
+        frame();
+        h.Move({entering ? 50.0f : 210.0f, 70});
+        h.Wheel(0, -1);
+        const auto [over, y] = frame();
+        ESIA_CHECK(over == entering && y == (entering ? 0 : 48));
+    }
+}
+
 ESIA_TEST(Layout, ProviderSlotsAndReports)
 {
     Harness h;

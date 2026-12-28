@@ -176,6 +176,14 @@ namespace esia::rhi::d3d
     DxgiFormats DxgiFormatsOf(Format f);
     // The rhi format of a host view (RTV) format; Unknown if the renderer cannot target it.
     Format FormatFromDxgi(DXGI_FORMAT f);
+
+    // ResolveSubresource always replaces the entire destination. A partial or offset copy needs
+    // a temporary resolve even when both textures have the same dimensions and the same origin.
+    inline bool CanResolveDirectly(const TextureDesc& dst, int x, int y, const TextureDesc& src, const IRect& rect)
+    {
+        return x == 0 && y == 0 && dst.width == src.width && dst.height == src.height &&
+               rect == IRect{0, 0, src.width, src.height};
+    }
     // R8G8B8A8_UNORM_SRGB -> R8G8B8A8_TYPELESS ...; other formats map to themselves
     DXGI_FORMAT DxgiTypeless(DXGI_FORMAT f);
     // The non-sRGB typed format of a family (R8G8B8A8_TYPELESS / _UNORM_SRGB -> _UNORM ...)

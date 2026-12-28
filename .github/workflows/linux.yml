@@ -41,6 +41,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test CTest report checks
+        run: python3 -B .github/scripts/test_ctest_report.py
+
       - name: Install toolchain, Mesa, Vulkan, shader tools, FreeType / HarfBuzz, X11 (the examples' frame)
         run: |
           sudo apt-get update
@@ -82,9 +85,7 @@ jobs:
         # Metal skips on Linux (its portable part is esia_rhi_metal_tests); everything else must run
         run: >
           python3 .github/scripts/ctest_report.py build/${{ matrix.preset }}/ctest-junit.xml --title ${{ matrix.preset }}
-          --require 'esia_conformance_(null|opengl|gles|vulkan)(_frames)?'
-          --require 'esia_conformance_vulkan_renderpass(_frames)?'
-          --require 'esia_rhi_(opengl|vulkan|metal)_tests' --require 'esia_glsl_link_tests' --require 'esia_text_ft_tests'
+          --suite linux
 
       - name: Upload conformance images and logs
         if: ${{ !cancelled() }}
@@ -107,10 +108,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Test shader staging and read-only checks
+        run: python3 -B tools/shaders/test_build_shaders.py -v
       - name: Install glslang, SPIRV-Tools, SPIRV-Cross
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends glslang-tools spirv-cross spirv-tools python3
+          sudo apt-get install -y --no-install-recommends glslang-tools spirv-cross spirv-tools python3 cmake ninja-build g++
       - name: Tool versions
         run: |
           glslangValidator --version | head -3
@@ -120,6 +123,8 @@ jobs:
       # the checked-in library (src/esia/shaders/generated) must be what the sources produce with these tools
       - name: Check the generated shaders
         run: python3 tools/shaders/build_shaders.py --check
+      - name: Verify one incremental build after a shader edit
+        run: python3 -B tools/shaders/test_incremental.py
 
   windows-mingw-cross:
     name: windows-mingw-cross (compile / link check)

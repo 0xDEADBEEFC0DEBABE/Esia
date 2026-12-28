@@ -78,6 +78,21 @@ ESIA_TEST(DrawList, QuadsPackTheirUvAndColor)
     ESIA_CHECK(q.packed[2] == (float)(0x10 + 256 * 0x20 + 65536 * 0xFF) && q.packed[3] == 128.0f);
 }
 
+ESIA_TEST(DrawList, QuadUvEdgesAreDistinct)
+{
+    // Test every point on both outer edges, including odd coordinates just above float's exact integer range.
+    for (int i = 0; i <= 4096; ++i)
+    {
+        const float v = (float)i;
+        const float right = QuadInstance::PackUvPair(4096, v);
+        const float bottom = QuadInstance::PackUvPair(v, 4096);
+        ESIA_CHECK(right >= 16777216.0f && (right - 16777216.0f) * 0.5f == v);
+        ESIA_CHECK((bottom - 16777216.0f) * 0.5f == (i == 4096 ? 4096.0f : 4097.0f + v));
+    }
+    ESIA_CHECK(QuadInstance::PackUvPair(4095, 4095) == 16777215.0f);
+    ESIA_CHECK(QuadInstance::PackUvPair(0, 0) == 0);
+}
+
 // Every geometry command keeps the bounds of its vertices as they are written (the planner's), through each way of
 // writing them, and again after positions were rewritten (Painter::PopScale).
 ESIA_TEST(DrawList, CommandsKeepTheirVertexBounds)

@@ -425,13 +425,41 @@ namespace esia::rhi::d3d12
             Tex* t = textures_.Find(tex.id);
             if (!t)
                 return;
-            if (t->wrapped)
+            const bool wrapped = t->wrapped;
+            if (wrapped)
                 wrapped_.erase(t->res.Get());
             FrameSlot& s = Slot();
             ReleaseViews(*t, &s);
             s.garbage.push_back(ComPtr<IUnknown>(t->res.Get()));
             std::erase_if(pending_, [&](const PendingOp& op) { return op.tex == tex.id; });
             textures_.Remove(tex.id);
+            // ResizeBuffers needs the last reference now, including older wrappers of the same
+            // resource. Outside a frame the fences can already prove that all work has finished.
+            if (wrapped)
+                ReleaseDeferred(false);
+        }
+
+        bool ReleaseDeferred(bool hostIdle)
+        {
+            if (cl_)
+                return false;
+            for (const auto& slot : slots_)
+            {
+                if (!slot->serial)
+                    continue;
+                // The ordinary age-based reuse rule for an unfenced slot applies only at BeginFrame.
+                // Outside it, only the host can confirm completion of an unfenced command list.
+                if (slot->hostFence || slot->fence)
+                {
+                    if (!Done(*slot))
+                        return false;
+                }
+                else if (!hostIdle)
+                    return false;
+            }
+            for (auto& slot : slots_)
+                ReleaseRetired(*slot);
+            return true;
         }
 
         TextureDesc GetTextureDesc(Texture tex) const override
@@ -855,10 +883,7 @@ namespace esia::rhi::d3d12
                 return;
             if (s->desc.samples > 1)
             {
-                // ResolveSubresource has no region: resolve the whole target straight into a destination of the same
-                // size at the same place (the backdrop copy: texels outside the region get the same, newer source
-                // texels, which nothing reads), else through a temporary
-                if (d->desc.width == s->desc.width && d->desc.height == s->desc.height && dstX == r.x0 && dstY == r.y0)
+                if (d3d::CanResolveDirectly(d->desc, dstX, dstY, s->desc, r))
                 {
                     Transition(cl_, *s, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
                     Transition(cl_, *d, D3D12_RESOURCE_STATE_RESOLVE_DEST);
@@ -1154,10 +1179,8 @@ namespace esia::rhi::d3d12
             return true;
         }
 
-        void RecycleSlot(FrameSlot& s)
+        void ReleaseRetired(FrameSlot& s)
         {
-            if (s.profilePending)
-                ReadTimestamps(s);
             s.garbage.clear();
             for (int i : s.freeSrvs)
                 srvs_.Free(i);
@@ -1165,6 +1188,13 @@ namespace esia::rhi::d3d12
                 rtvs_.Free(i);
             s.freeSrvs.clear();
             s.freeRtvs.clear();
+        }
+
+        void RecycleSlot(FrameSlot& s)
+        {
+            if (s.profilePending)
+                ReadTimestamps(s);
+            ReleaseRetired(s);
             s.ring.Reset();
             s.tableOffset = 0;
         }
@@ -1606,6 +1636,12 @@ namespace esia::rhi::d3d12
     {
         auto* d = dynamic_cast<D3D12Device*>(&device);
         return d ? d->SlotCount() : 0;
+    }
+
+    bool ReleaseDeferredAfterIdle(Device& device)
+    {
+        auto* d = dynamic_cast<D3D12Device*>(&device);
+        return d && d->ReleaseDeferred(true);
     }
 
     // ------------------------------------------------------------------ headless (conformance suite)

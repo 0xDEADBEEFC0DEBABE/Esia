@@ -434,6 +434,7 @@ namespace esia::rhi
         }
         // Copies `srcRect` of `src` to (dstX, dstY) of `dst`. Outside passes. A multisampled source is resolved.
         // dst has src's format or its RawFormat (the bits are copied, never converted).
+        // All texels outside the destination rectangle retain their values and row order.
         virtual void CopyTexture(Texture dst, int dstX, int dstY, Texture src, const IRect& srcRect) = 0;
 
         // ---- host callbacks (DrawCmdKind::Callback): the API object host code records its own draws with, inside

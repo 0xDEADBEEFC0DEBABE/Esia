@@ -95,7 +95,8 @@ namespace esia::rhi::opengl
             GLuint rbo = 0;          // multisampled color renderbuffer
             GLuint fbo = 0;          // framebuffer with the texture / renderbuffer as color 0
             bool wrapped = false;    // a host framebuffer: fbo and tex belong to the host
-            bool bottomUp = false;   // rows in GL's bottom-left order (rendered, or copied from a render target)
+            bool bottomUp = false;   // fixed at creation: render targets use GL's bottom-left row order
+            int RowStart(int y, int height) const { return bottomUp ? desc.height - (y + height) : y; }
         };
         struct Buf
         {
@@ -125,10 +126,11 @@ namespace esia::rhi::opengl
             GLint ubo[3];
             GLint64 uboStart[3], uboSize[3];
             GLint viewport[4], scissor[4], polygonMode[2];
-            GLfloat clearColor[4];
+            GLfloat indexedViewport[4], clearColor[4];
             GLboolean colorMask[4];
             GLint blendSrcRgb, blendDstRgb, blendSrcAlpha, blendDstAlpha, blendEqRgb, blendEqAlpha;
             bool blend, scissorTest, depthTest, stencilTest, cullFace, rasterizerDiscard, alphaToCoverage, multisample, srgb;
+            bool sampleCoverage, sampleMask, primitiveRestart, fixedRestart;
             GLint pack[4], unpack[4];   // alignment, row length, skip rows, skip pixels
         };
 
@@ -174,9 +176,16 @@ namespace esia::rhi::opengl
         void BindUnit(int unit, GLuint tex);
         void BindSampler(int unit, GLuint sampler);
         void SaveUnit(int unit);
+        void FullViewport(int width, int height);
+        void ScissorBox(int x, int y, int width, int height);
+        void ScissorEnabled(bool on);
         void SetScissorTest(bool on);
         void SetSrgbWrite(bool on);
         void SetBlend(BlendMode mode);
+        void BlendEnabled(bool enabled);
+        void BlendFactors(GLenum srcRgb, GLenum dstRgb, GLenum srcAlpha, GLenum dstAlpha);
+        void BlendEquation(GLenum rgb, GLenum alpha);
+        void ColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a);
         void UseProgram(GLuint program);
         void BindVertexArray(GLuint vao);
         void PrepareDraw();
@@ -211,6 +220,7 @@ namespace esia::rhi::opengl
         bool srgbDecodeControl_ = false;   // EXT_texture_sRGB_decode: sRGB textures can be sampled raw
         bool debugOutput_ = false;         // our KHR_debug callback is installed
         bool disjointQuery_ = false;       // GL_GPU_DISJOINT_EXT can be read (GLES timer queries)
+        bool hasSampleMask_ = false, hasFixedRestart_ = false;
         int maxSamples_ = 1;
         std::uint32_t errors_ = 0;
         std::uint32_t callbackErrors_ = 0;   // errors the KHR_debug callback reported since the last CheckErrors

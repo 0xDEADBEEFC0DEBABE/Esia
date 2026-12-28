@@ -69,8 +69,8 @@ namespace esia
     // shape (SetShape), so that shapes and the text among them draw in one draw. Whole numbers and plain floats, exact in
     // a float, so every shader model decodes them (SM3 without integers too):
     //   rect     x0, y0, x1, y1 (UI units); a segment's end points
-    //   packed   a textured quad: u0 + 4096 v0, (u1 - u0) + 4096 (v1 - v0) (its uv in 1/4096 - exact for whole texels of
-    //            power-of-two textures up to 4096 wide, as glyph pages and tiles are), R + 256 G + 65536 B, A (0 .. 255)
+    //   packed   a textured quad: packed UV origin and extent in units of 1/4096 (PackUvPair, including a
+    //            full width or height), R + 256 G + 65536 B, A (0 .. 255)
     //            + 256 for plain coverage (SetCoverage)
     //            a shape: -1 - (kind + 8 (smoothing in 1/1023 + 1024 stroke align in 1/64)), its radius (any float),
     //            R + 256 G + 65536 B, A + 256 stroke width (in 1/64 UI units, below 1024)
@@ -198,12 +198,22 @@ namespace esia
             return Rect((rect[0] < rect[2] ? rect[0] : rect[2]) - e, (rect[1] < rect[3] ? rect[1] : rect[3]) - e,
                         (rect[0] > rect[2] ? rect[0] : rect[2]) + e, (rect[1] > rect[3] ? rect[1] : rect[3]) + e);
         }
+        // The usual two 12-bit fields cannot represent 4096. Reserve the next 8193 representable
+        // floats for the two outer edges. Above 2^24 adjacent floats are two units apart.
+        static float PackUvPair(float u, float v)
+        {
+            if (u == 4096.0f)
+                return 16777216.0f + 2.0f * v;
+            if (v == 4096.0f)
+                return 16777216.0f + 2.0f * (4097.0f + u);
+            return u + 4096.0f * v;
+        }
         static void PackUv(Vec2 uv0, Vec2 uv1, float* out)
         {
             const float u0 = (float)(std::int32_t)(uv0.x * 4096.0f + 0.5f), v0 = (float)(std::int32_t)(uv0.y * 4096.0f + 0.5f);
             const float u1 = (float)(std::int32_t)(uv1.x * 4096.0f + 0.5f), v1 = (float)(std::int32_t)(uv1.y * 4096.0f + 0.5f);
-            out[0] = u0 + 4096.0f * v0;
-            out[1] = (u1 - u0) + 4096.0f * (v1 - v0);
+            out[0] = PackUvPair(u0, v0);
+            out[1] = PackUvPair(u1 - u0, v1 - v0);
         }
         static void PackColor(std::uint32_t color, float* out)
         {

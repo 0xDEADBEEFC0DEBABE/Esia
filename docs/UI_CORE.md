@@ -43,13 +43,14 @@ code. The architecture around the core (renderer, RHI, text) is in [REWRITE.md](
 `Context::NewFrame(FrameParams)`:
 
 1. the queued input is applied to `InputState` (a second change of the same button or key waits for the next
-   frame, `InputPending()` tells the host);
+   frame, `InputPending()` tells the host). A held button remembers the greatest distance from its press
+   across all accepted moves. Returning near the press later in the frame preserves the drag threshold crossing.
 2. last frame's hit, child and laid-out records become the ones this frame reads; windows that were not submitted
    last frame lose focus and drag; windows unused for `ContextDesc::retainFrames` frames are freed (with their
    child and item records), and so is unused `State<T>` storage;
 3. popups that were not submitted last frame close; window move / resize is updated;
-4. content moves: smooth scroll areas glide a step, the wheel goes to the innermost scroll area under the mouse that
-   can scroll that way (section 8);
+4. smooth scroll areas glide a step. A wheel event uses the current pointer position and the updated child clips
+   to find its owner before it moves the content (section 8);
 5. the **hit test** (section 4): the hovered window and the front-most item under the mouse from last frame's
    rects, shifted by how far their scroll areas just moved; then per-button **press ownership** for the buttons
    pressed this frame (section 5), a click outside the open popups dismisses them, and a resize starts from a window
@@ -111,19 +112,24 @@ hover in every frame, including the frame a touch moves and presses at once. `It
 
 **Disabled items** (`ItemFlags_Disabled`) are hit like any item: they claim the hover (the item below does not get
 it, a drag on them does not move the window), but `ItemHoverable` returns false and `ButtonBehavior` neither hovers
-nor activates. An item that becomes disabled while active is deactivated by its `ItemAdd`. `ButtonBehavior` takes
-the item flags; when called right after `ItemAdd` for the same id it also uses the flags given there.
+nor activates. Disabling an item clears its active state and keyboard focus. The next Tab or Shift+Tab chooses
+an enabled, focusable item. `ButtonBehavior` takes
+the item flags and also uses the flags from the most recent `ItemAdd` for the same id in this frame.
 
 **Buttons.** An item made active another way (`SetActiveId` from a key, a field that stays active) is kept alive by
 `ButtonBehavior` but not treated as held or released by a mouse button. `ButtonBehavior` activates on a click of an enabled mouse button over the item, holds while the button
 is down (`held`), and presses on release over the item (default), on click (`ButtonFlags_PressOnClick`), on a double
 click (`ButtonFlags_PressOnDoubleClick`). `ButtonFlags_Repeat` presses on the click, then repeatedly after
 `InputConfig::keyRepeatDelay` at `keyRepeatRate` while held over the item, and never on the release.
-`ButtonResult::clicks` is the click count of the press that activated it.
+`ButtonResult::clicks` is the click count of the press that activated it. A button that is clipped while held
+can skip `ButtonBehavior`. If it is still clipped on release, `EndFrame` ends its press without a click.
+The UI still receives the release frame.
 
 **Status.** `ItemStatusOf(id)` / `LastItemStatus()` return `{hovered, active, focused, disabled, pressed, visible,
 rect}` as the core knows them this frame - what a theme needs to pick a state color without the widget passing
-flags around.
+flags around. A registered id keeps its original rectangle, visibility and press result through the frame,
+including after other items are submitted. This also applies to items that never participate in hit testing.
+The rectangle comes from `ItemAdd` before clipping. Active state and keyboard focus reflect the time of the query.
 
 ## 5. Input routing: press ownership, keys, Tab, capture
 
@@ -148,16 +154,33 @@ bool KeyPressed(Key key, Id asker = 0, bool repeat = true) const;   // false whe
 bool KeyDown(Key key, Id asker = 0) const;
 ```
 
-A claim made during frame N is seen by every query after it in frame N and by all of frame N+1. Ownership has a
-fixed precedence, so the order in which widgets are submitted does not decide it and two claimants never both see a
-key: the keyboard's owner (`ClaimKeyboard`, the editor that edits) outranks per-key claims; within a frame the first
-claim of a key wins; last frame's owner keeps the key while it renews its claim (a newcomer gets it the frame after
-the owner stops claiming). A multiline editor claims Tab and keeps it; a dialog claims Enter and
-Escape before its buttons ask for them; a popup's Escape is only used when nobody claimed it.
+A claim lasts through the next frame. Among claims of the same kind, last frame's owner has priority while it
+renews the claim. With no previous owner the first claim wins. An unclaimed key can be read by any widget.
+
+**Declare first, then query.** A whole-keyboard claim outranks an individual key claim when both are in place
+before the first successful query. To give a multiline editor priority on the very frame it starts editing,
+let it claim the keyboard before the dialog handles its shortcuts. The two claims can come in either order.
+
+```cpp
+c.ClaimKey(Key::Enter, dialog);
+if (editing)
+    c.ClaimKeyboard(editor);
+if (editing && c.KeyPressed(Key::Enter, editor, false))
+    InsertNewline();
+if (c.KeyPressed(Key::Enter, dialog, false))
+    AcceptDialog();
+```
+
+**Claim and query immediately.** A claimant that has already received a positive `KeyPressed` or `KeyDown`
+keeps that key for the rest of the frame. It can query the key again. If the dialog has already handled Enter
+before the editor first claims the keyboard, the editor receives other keys immediately and takes Enter on the
+next frame. A failed query leaves the key available for higher-priority claims. Use `Input()` for raw key state
+when checking input independently of widget ownership.
 
 **Tab navigation runs last.** Tab / Shift+Tab are handled in `EndFrame`, after every widget had its chance to claim
 the key, over this frame's focusable items (`ItemFlags_Focusable`, not disabled) in submission order. It does nothing
-while an item is active.
+while an item is active. The first Tab uses the Shift state at the time of the press. Auto-repeat uses the
+current Shift state.
 
 **Touch: a press that may yet be a scroll.** On a phone a finger that lands on a row and moves along the list
 scrolls it; the row never presses. `ButtonBehavior` does this for a press marked as a finger's:
@@ -195,9 +218,11 @@ void BeginGroup();  void EndGroup();        // a container with the cursor layou
 ```
 
 `size` > 0 is fixed per axis, otherwise the container fits its content; `fillWidth` takes the available width (minus
-`|size.x|` when `size.x` < 0: WGT's `width = -N` cards). A fitted container offers its children what its parent
+`|size.x|` when `size.x` < 0: WGT's `width = -N` cards). A filled width stays at zero if the reservation takes
+all available space. A fitted container offers its children what its parent
 offers it. The container is laid out as one item of its parent with its padding, and with the baseline of its first
-child (or the provider's).
+child (or the provider's). This baseline is relative to the container's content origin, including while scrolled
+above the top of the display.
 
 **The cursor layout** (no provider) is the default: items go below each other with `LayoutMetrics::itemSpacing`,
 `SameLine`, `NewLine`, `Spacing`, `Indent` work as before, `SetCursorPos` places the next item explicitly.
@@ -271,7 +296,8 @@ whole). Integer layouts at scale 1 are unchanged.
 * **DPI per window**: `Context::SetMonitors(std::vector<Monitor>)` (rect in UI units, scale = physical pixels per
   UI unit). A window's `Scale()` is the scale of the monitor under its center (without monitors,
   `FrameParams::framebufferScale.x`); `ScaleChanged()` is true for the frame it changed, and the window's size is
-  scaled by the ratio (anchored at its top-left) so its content keeps its physical size. With hysteresis: the
+  scaled by the ratio so its content keeps its physical size. A `SetNextWindowPos` that applies this frame
+  keeps the requested pivot at the anchor through the scale change. Otherwise the top-left stays fixed. The
   switch happens only when the rescaled window is still centered on the new monitor, so a window on a boundary
   does not flip between two scales every frame. `Context::Scale()` is the current window's scale:
   widget metrics (`Theme::metrics.scale`) and the layout's pixel snapping use it.
@@ -306,7 +332,9 @@ drag-to-scroll checks it with `HoveredId() == 0`.
 | `SetNextScroll(Vec2)` | the next `Begin` / `BeginChild` starts at this offset (a negative component is left alone), clamped at its end to the range measured then, so it works on an area's first frame (restoring a saved position); on a window already begun this frame it is a request for its `End` |
 
 The wheel goes to the innermost scroll area under the mouse (from last frame's records) that can still move in that
-direction, else outward to its parents and the window; Shift+wheel scrolls horizontally. While it keeps turning it
+direction, else outward to its parents and the window. `InputState::ScrollWheel()` redirects vertical notches to
+the horizontal axis when Shift is held at that event, even if the key changes again in the same frame. Native
+horizontal notches stay horizontal. `Wheel()` keeps the raw input for widgets. While the wheel keeps turning it
 stays with the area it scrolled (per axis), as a browser latches it: the window scrolling a table in under the mouse
 does not hand the table the rest of the turn, and an area at its end does not pass it on to its parent halfway. A
 pause of 0.3 s, moving the mouse or leaving the window ends that. An item submitted with `ItemFlags_Wheel` (a plot
@@ -340,13 +368,16 @@ bool BeginTooltip();    void EndTooltip();                  // WindowLayer::Tool
 * **Stack.** Open popups form a stack. `OpenPopup` inside a popup keeps the popups up to it (a submenu replaces a
   sibling submenu); outside any popup it replaces the whole stack (one menu at a time). A popup that is not
   submitted in a frame closes.
-* **Placement.** `PopupOptions::pos` and `pivot` (default: the mouse position when opened, pivot top-left);
-  `WindowFlags_AutoSize` by default (on whole pixels, section 7), `minSize`, `maxSize`; kept entirely on screen.
-* **Focus.** An opened popup comes to the front of the overlay layer and takes window focus.
+* **Placement.** `PopupOptions::pos` and `pivot` (default: the mouse position when opened, pivot top-left),
+  `WindowFlags_AutoSize` by default (on whole pixels, section 7), `minSize`, `maxSize`. The display size limits
+  the popup's viewport. Its full measured content remains scrollable.
+* **Focus.** An opened popup comes to the front of the overlay layer and takes window focus. This includes a
+  submenu opened by a mouse press while its parent is under the pointer.
 * **Click-away.** A click outside the popup and its child popups closes them. With
   `PopupOptions::consumeClickAway` (default) the dismissing press belongs to the popup: the item under it does not
   react until the release (iOS behavior); otherwise the click goes through (ImGui behavior).
-* **Escape** closes the top popup when no item claimed it.
+* **Escape** closes the top popup when no item claimed it. A popup closed by Escape or by the application
+  leaves hit testing before the next press, even if that press arrives on the very next frame.
 * **Tooltips** follow the mouse (offset `LayoutMetrics::tooltipOffset`), stay on screen, never take the hover; every
   `BeginTooltip` of a frame adds to the same tooltip window.
 

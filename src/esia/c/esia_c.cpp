@@ -154,7 +154,6 @@ namespace
     // a painter's C++ object, or null (no painter, or one never reset onto a list); a queue's: the calling thread's (its
     // batch begun if none is open)
     Painter* P(esia_painter* p) { return !p ? nullptr : p->queue ? &p->queue->Paint() : p->painter ? &*p->painter : nullptr; }
-    const Painter* P(const esia_painter* p) { return !p ? nullptr : p->queue ? &p->queue->Paint() : p->painter ? &*p->painter : nullptr; }
 
     void Out(esia_vec2* out, Vec2 v)
     {
@@ -1037,13 +1036,13 @@ ESIA_C_API void esia_painter_text_box_styled(esia_painter* p, esia_rect r, esia_
 
 ESIA_C_API esia_vec2 esia_painter_measure_text(esia_painter* p, esia_font font, const char* str, int32_t len, float wrap_width)
 {
-    if (Painter* q = P(p); q && str)
-    {
-        ESIA_C_GUARD_BEGIN
-        return esia::c::FromVec2(q->MeasureText(ToFont(font), View(str, len), wrap_width));
-        ESIA_C_GUARD_END(esia_vec2{})
-    }
-    return {0, 0};
+    if (!str || !p || (!p->queue && !p->painter))
+        return {0, 0};
+    ESIA_C_GUARD_BEGIN
+    const auto value = View(str, len);
+    return esia::c::FromVec2(p->queue ? p->queue->MeasureText(ToFont(font), value, wrap_width)
+                                      : p->painter->MeasureText(ToFont(font), value, wrap_width));
+    ESIA_C_GUARD_END(esia_vec2{})
 }
 
 ESIA_C_API void esia_painter_icon(esia_painter* p, esia_vec2 center, esia_font font, uint32_t codepoint, esia_color color)
@@ -1064,8 +1063,9 @@ ESIA_C_API void esia_painter_set_text_outline(esia_painter* p, float width, esia
 
 ESIA_C_API float esia_painter_snap_to_pixel(const esia_painter* p, float v)
 {
-    const Painter* q = P(p);
-    return q ? q->SnapToPixel(v) : v;
+    if (p && p->queue)
+        return p->queue->SnapToPixel(v);
+    return p && p->painter ? p->painter->SnapToPixel(v) : v;
 }
 
 ESIA_C_API void esia_painter_push_mask(esia_painter* p, esia_rect r, float radius)
@@ -1118,14 +1118,16 @@ ESIA_C_API void esia_painter_pop_scale(esia_painter* p)
 
 ESIA_C_API esia_vec2 esia_painter_scaled(const esia_painter* p, esia_vec2 point)
 {
-    const Painter* q = P(p);
-    return q ? esia::c::FromVec2(q->Scaled(ToVec2(point))) : point;
+    if (p && p->queue)
+        return esia::c::FromVec2(p->queue->Scaled(ToVec2(point)));
+    return p && p->painter ? esia::c::FromVec2(p->painter->Scaled(ToVec2(point))) : point;
 }
 
 ESIA_C_API float esia_painter_scale_factor(const esia_painter* p)
 {
-    const Painter* q = P(p);
-    return q ? q->ScaleFactor() : 1.0f;
+    if (p && p->queue)
+        return p->queue->ScaleFactor();
+    return p && p->painter ? p->painter->ScaleFactor() : 1.0f;
 }
 
 ESIA_C_API void esia_painter_set_alpha(esia_painter* p, float alpha)
@@ -1136,8 +1138,9 @@ ESIA_C_API void esia_painter_set_alpha(esia_painter* p, float alpha)
 
 ESIA_C_API float esia_painter_alpha(const esia_painter* p)
 {
-    const Painter* q = P(p);
-    return q ? q->Alpha() : 1.0f;
+    if (p && p->queue)
+        return p->queue->Alpha();
+    return p && p->painter ? p->painter->Alpha() : 1.0f;
 }
 
 ESIA_C_API void esia_painter_begin_glow_layer(esia_painter* p, esia_color tint, float radius, float intensity, float content_opacity)

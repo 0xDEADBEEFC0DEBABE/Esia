@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -36,9 +37,6 @@ namespace esia
         double published[3] = {0.0, 0.0, 0.0};
         int write = 0, ready = 1, read = 2;
         bool fresh = false;         // `ready` holds a batch the render thread has not taken
-
-        // the render thread's
-        std::atomic<bool> shown{false};   // `read` holds a published batch (Threads reads it from any thread)
 
         // the drawing thread's
         bool open = false;          // a batch is being drawn into lists[write]
@@ -67,10 +65,17 @@ namespace esia
         bool frameSet = false;
         std::uint32_t nextIndex = 0;
         double lastSweep = 0.0;
+        std::atomic<int> shown{0};   // nonempty, unexpired lists in the last Compose
         // Compose's scratch
         std::vector<Producer*> sorted;
         std::vector<const DrawList*> lists;
         std::vector<std::unique_ptr<Producer>> dropped;
+
+        DrawQueueFrame Frame() const
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return frame;
+        }
     };
 
     namespace
@@ -82,6 +87,7 @@ namespace esia
         };
         thread_local CacheEntry tProducers[4] = {};   // trivially destructible: nothing runs at thread exit
         thread_local unsigned tNext = 0;
+        thread_local std::uint64_t tDrawingThread = 0;   // CurrentThreadToken once this thread has drawn
 
         // A thread that draws through queues only gets its batches - its text system's NewFrame - from them: one a burst,
         // begun where the first of its lists to open since the thread's last one opens (a thread drawing into several
@@ -89,6 +95,23 @@ namespace esia
         // those.
         thread_local std::uint64_t tQueueBatch = 0;    // ThreadBatchEpoch of the batch queues began last (0: none)
         thread_local std::uint64_t tQueueFrames = 0;   // how many they began
+
+        // Measurement can prepare a text frame before the first draw. It owns no DrawList or pins of
+        // a queue producer. ReleaseThread can replace the text worker without changing the batch epoch.
+        struct MeasuredFrame
+        {
+            std::uint64_t serial = 0, epoch = 0;
+            text::RasterParams params;
+            std::uint64_t generation = 0;
+
+            bool Active() const { return serial && InThreadBatch() && epoch == ThreadBatchEpoch(); }
+            bool Matches(std::uint64_t queue, const DrawQueueFrame& f, text::TextSystem& system) const
+            {
+                return serial == queue && Active() && params.pixelsPerUnit == f.pixelsPerUnit && params.time == f.time &&
+                       generation == system.DrawGeneration();
+            }
+        };
+        thread_local MeasuredFrame tMeasured;
 
         DrawQueue::Producer* Cached(std::uint64_t serial)
         {
@@ -160,33 +183,39 @@ namespace esia
         }
     }
 
-    DrawQueue::Producer& DrawQueue::Me()
+    DrawQueue::Producer* DrawQueue::FindProducer(bool create) const
     {
         Impl& m = *impl_;
         if (Producer* p = Cached(m.serial))
-            return *p;
-        // not among the queues the thread used last (one drawing into more than four): its producer is found again -
-        // or made, at its first call
-        const std::uint64_t thread = CurrentThreadToken();
+            return p;
+        // Eviction from the four-entry cache leaves the producer and any open batch in the queue.
+        if (!tDrawingThread)
+        {
+            if (!create)
+                return nullptr;
+            tDrawingThread = CurrentThreadToken();
+        }
         Producer* p = nullptr;
         {
             std::lock_guard<std::mutex> lock(m.mutex);
             for (const std::unique_ptr<Producer>& q : m.producers)
-                if (q->thread == thread && !q->released)
+                if (q->thread == tDrawingThread && !q->released)
                 {
                     p = q.get();
                     break;
                 }
             if (!p)
             {
+                if (!create)
+                    return nullptr;
                 m.producers.push_back(std::make_unique<Producer>());
                 p = m.producers.back().get();
-                p->thread = thread;
+                p->thread = tDrawingThread;
                 p->index = m.nextIndex++;
             }
         }
         tProducers[tNext++ & 3u] = CacheEntry{m.serial, p};
-        return *p;
+        return p;
     }
 
     // The calling thread's producer with a batch open. In the automatic mode a call after a pause publishes the batch
@@ -194,7 +223,7 @@ namespace esia
     DrawQueue::Producer& DrawQueue::Mine()
     {
         Impl& m = *impl_;
-        Producer* p = &Me();
+        Producer* p = FindProducer(true);
         double now = 0.0;
         if (!p->explicitCommits)
         {
@@ -215,11 +244,7 @@ namespace esia
         }
         if (!p->open)
         {
-            DrawQueueFrame f;
-            {
-                std::lock_guard<std::mutex> lock(m.mutex);
-                f = m.frame;
-            }
+            const DrawQueueFrame f = m.Frame();
             // the write list is free: Commit swapped it out of `ready` (never drawn), or Compose let it go - its pins go
             p->leases[p->write].Release();
             DrawList& list = p->lists[p->write];
@@ -227,12 +252,13 @@ namespace esia
             // The thread's batch: its own (the render thread's frame), or one the queues begin - where none is open, or
             // where this list's last one is still the latest they began (a new burst). The text system's NewFrame begins
             // it with the frame's density and clock.
-            if (!InThreadBatch() || (ThreadBatchEpoch() == tQueueBatch && p->frames == tQueueFrames))
+            if (!InThreadBatch() || tMeasured.Active() || (ThreadBatchEpoch() == tQueueBatch && p->frames == tQueueFrames))
             {
-                if (m.desc.text)
-                    m.desc.text->NewFrame({f.pixelsPerUnit, f.time});
-                else
+                if (!m.desc.text)
                     BeginThreadBatch();
+                else if (!tMeasured.Matches(m.serial, f, *m.desc.text))
+                    m.desc.text->NewFrame({f.pixelsPerUnit, f.time});
+                tMeasured = {};
                 tQueueBatch = ThreadBatchEpoch();
                 ++tQueueFrames;
             }
@@ -250,24 +276,83 @@ namespace esia
                 p->burstStart = now;
             }
         }
-        else if (m.desc.text && p->painter->Env().text != m.desc.text->ThreadSystem())
+        else if (m.desc.text)
         {
-            // the thread let its text state go since the batch began (TextSystem::ReleaseThread: a pool between two
-            // tasks): a Painter over its new one - never one over the state that went
-            PainterEnv env = p->painter->Env();   // (a copy: emplace ends the Painter it belongs to first)
-            env.text = m.desc.text;
-            p->painter.emplace(p->lists[p->write], env);
+            // ReleaseThread can replace the worker between tasks, even at the same address.
+            // Only the worker and its tile cache change. The painter's stacks belong to this list.
+            p->painter->env_.text = m.desc.text->ThreadSystem();
+            p->painter->tileGeneration_ = 0;
         }
         return *p;
     }
 
-    DrawList& DrawQueue::List() { return Mine().lists[Mine().write]; }
+    DrawList& DrawQueue::List()
+    {
+        Producer& p = Mine();
+        return p.lists[p.write];
+    }
 
     Painter& DrawQueue::Paint() { return *Mine().painter; }
 
+    const Painter* DrawQueue::OpenPainter() const
+    {
+        const Producer* p = FindProducer(false);
+        return p && p->open ? &*p->painter : nullptr;
+    }
+
+    float DrawQueue::Alpha() const
+    {
+        const Painter* p = OpenPainter();
+        return p ? p->Alpha() : impl_->desc.env.alpha;
+    }
+
+    float DrawQueue::ScaleFactor() const
+    {
+        const Painter* p = OpenPainter();
+        return p ? p->ScaleFactor() : 1.0f;
+    }
+
+    Vec2 DrawQueue::Scaled(Vec2 point) const
+    {
+        const Painter* p = OpenPainter();
+        return p ? p->Scaled(point) : point;
+    }
+
+    float DrawQueue::SnapToPixel(float v) const
+    {
+        if (const Painter* p = OpenPainter())
+            return p->SnapToPixel(v);
+        const float scale = impl_->Frame().pixelsPerUnit;
+        const float rs = scale > 0.0f ? scale : 1.0f;
+        return std::floor(v * rs + 0.5f) / rs;
+    }
+
+    Vec2 DrawQueue::MeasureText(text::FontRef font, std::string_view text, float wrapWidth) const
+    {
+        const Impl& m = *impl_;
+        if (!m.desc.text)
+            return {};
+        const Producer* p = FindProducer(false);
+        // Honour an existing application frame. Otherwise use the density the queue would have
+        // supplied to NewFrame, without creating a producer or running Mine's publication logic.
+        if ((!p || !p->open) && (!InThreadBatch() || tMeasured.Active() ||
+                                (ThreadBatchEpoch() == tQueueBatch && p && p->frames == tQueueFrames)))
+        {
+            const DrawQueueFrame f = m.Frame();
+            if (!tMeasured.Matches(m.serial, f, *m.desc.text))
+            {
+                const text::RasterParams params{f.pixelsPerUnit, f.time};
+                m.desc.text->NewFrame(params);
+                tMeasured = {m.serial, ThreadBatchEpoch(), params, m.desc.text->DrawGeneration()};
+            }
+        }
+        // The worker cached by an open Painter may have been released between tasks on this thread.
+        return m.desc.text->Measure(font, text, wrapWidth).size;
+    }
+
     void DrawQueue::Commit()
     {
-        Producer& p = Me();
+        Producer& p = *FindProducer(true);
         p.explicitCommits = true;   // this thread's batches end only at its commits from now on
         if (p.open)
             Publish(p);
@@ -276,13 +361,13 @@ namespace esia
     void DrawQueue::Done()
     {
         // (a long call - a glyph's first rasterization - is no pause)
-        if (Producer* p = Cached(impl_->serial); p && !p->explicitCommits)
+        if (Producer* p = FindProducer(false); p && !p->explicitCommits)
             p->lastCall = Now();
     }
 
     void DrawQueue::Discard()
     {
-        Producer* p = Cached(impl_->serial);
+        Producer* p = FindProducer(false);
         if (!p || !p->open)
             return;
         p->painter.reset();
@@ -301,14 +386,14 @@ namespace esia
 
     void DrawQueue::SetOrder(int order)
     {
-        Producer& p = Mine();
+        Producer& p = *FindProducer(true);   // changing the order must not open an empty batch
         std::lock_guard<std::mutex> lock(impl_->mutex);
         p.order = order;
     }
 
     void DrawQueue::ReleaseThread()
     {
-        Producer* p = Cached(impl_->serial);
+        Producer* p = FindProducer(false);
         if (!p)
             return;
         if (p->open)
@@ -329,9 +414,6 @@ namespace esia
     {
         Impl& m = *impl_;
         const double now = Now();
-        // the render thread's own drawing: this frame
-        if (Producer* mine = Cached(m.serial); mine && mine->open)
-            Publish(*mine);
         {
             std::lock_guard<std::mutex> lock(m.mutex);
             if (!m.frameSet)
@@ -366,6 +448,10 @@ namespace esia
         m.lists.clear();
         for (Producer* p : m.sorted)
         {
+            // Check the render thread's own batch here, even if another queue displaced it from the cache.
+            // Only the owning thread may read open.
+            if (p->thread == tDrawingThread && p->open)
+                Publish(*p);
             Lease letGo;
             {
                 std::lock_guard<std::mutex> lock(p->mutex);
@@ -374,27 +460,27 @@ namespace esia
                     std::swap(p->ready, p->read);
                     letGo = std::move(p->leases[p->ready]);   // the list drawn last frame
                     p->fresh = false;
-                    p->shown.store(true, std::memory_order_relaxed);
                 }
             }
             letGo.Release();
             const DrawList& list = p->lists[p->read];
-            if (p->shown.load(std::memory_order_relaxed) && !list.Empty() && (m.desc.maxAge <= 0.0 || now - p->published[p->read] <= m.desc.maxAge))
+            if (!list.Empty() && (m.desc.maxAge <= 0.0 || now - p->published[p->read] <= m.desc.maxAge))
                 m.lists.push_back(&list);
+            else
+                // Only Compose owns the read slot. The previous Render has returned, and an empty or
+                // expired list can never become visible again (Now is monotonic).
+                p->leases[p->read].Release();
         }
         if (place == Place::Above)
             dd.lists.insert(dd.lists.end(), m.lists.begin(), m.lists.end());
         else
             dd.lists.insert(dd.lists.begin(), m.lists.begin(), m.lists.end());
+        m.shown.store((int)m.lists.size(), std::memory_order_relaxed);
     }
 
     int DrawQueue::Threads() const
     {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        int n = 0;
-        for (const std::unique_ptr<Producer>& p : impl_->producers)
-            n += p->shown.load(std::memory_order_relaxed) ? 1 : 0;
-        return n;
+        return impl_->shown.load(std::memory_order_relaxed);
     }
 
     // ---- ImDrawList's helpers

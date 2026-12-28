@@ -31,7 +31,9 @@
 // * ReadPixels (tests, screenshots) needs Desc::queue: it records a copy on the device's own list, executes it and
 //   waits. With host command lists, call it after the host executed the frame.
 // * WrapRenderTarget: the resource is in `state` when a frame starts and is returned to it at EndFrame; it is cached
-//   per resource (cheap every frame) and holds a reference: DestroyTexture it before IDXGISwapChain::ResizeBuffers.
+//   per resource and holds a reference. Before IDXGISwapChain::ResizeBuffers, wait for GPU completion, call
+//   DestroyTexture on each wrapper and release the host's own references. For unfenced host lists or wrappers
+//   already destroyed while work was in flight, call ReleaseDeferredAfterIdle before resizing.
 //   It is sampleable (the no-copy capture path) when it has one sample, allows shader resources, and its storage is
 //   not a typed sRGB format.
 // * Shader model 5.0 bytecode (D3DCompile from d3dcompiler_47.dll, compiled at runtime and cached per process).
@@ -62,6 +64,11 @@ namespace esia::rhi::d3d12
 
     // Diagnostics: the frame slots the device has made (more than framesInFlight when host fences lagged behind).
     int FrameSlotCount(Device& device);
+
+    // After all command lists referencing these resources have finished, release pending resources and
+    // descriptors without starting a new frame. The caller guarantees completion for unfenced host lists.
+    // Does not wait. Returns false for a different backend, an open frame or any outstanding tracked fence.
+    bool ReleaseDeferredAfterIdle(Device& device);
 
     // `rtv` is the host's descriptor of a render target view of the resource in `format` (e.g. an _SRGB view of a
     // UNORM swap-chain buffer); the resource is in `stateOnEntryAndExit` whenever no Esia frame is recording.

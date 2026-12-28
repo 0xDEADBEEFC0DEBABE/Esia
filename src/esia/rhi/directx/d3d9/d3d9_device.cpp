@@ -309,6 +309,8 @@ namespace esia::rhi::d3d9
                             (unsigned long)dc.MaxPixelShader30InstructionSlots);
 
             renderTargets_ = std::max<DWORD>(1, dc.NumSimultaneousRTs);
+            if (restore_)
+                hostTargets_.resize(renderTargets_);
             psSlots_ = dc.MaxPixelShader30InstructionSlots;
             caps_.fxStorage = FxStorage::Texture;
             caps_.quadAttributes = true;   // the quads from an instance stream, not the instance texture
@@ -661,8 +663,12 @@ namespace esia::rhi::d3d9
             ++frame_;
             if (restore_)
             {
-                log_.Check(dev_->CreateStateBlock(D3DSBT_ALL, &hostState_), "CreateStateBlock");
-                dev_->GetRenderTarget(0, &hostTarget_);
+                if (!log_.Check(dev_->CreateStateBlock(D3DSBT_ALL, &hostState_), "CreateStateBlock"))
+                    return false;
+                // State blocks exclude the render targets. Unbound MRT slots return D3DERR_NOTFOUND.
+                for (DWORD i = 0; i < renderTargets_; ++i)
+                    if (FAILED(dev_->GetRenderTarget(i, &hostTargets_[i])))
+                        hostTargets_[i] = nullptr;
                 if (FAILED(dev_->GetDepthStencilSurface(&hostDepth_)))
                     hostDepth_ = nullptr;
             }
@@ -696,14 +702,17 @@ namespace esia::rhi::d3d9
                 dev_->SetTexture(D3DVERTEXTEXTURESAMPLER0 + i, nullptr);
             if (restore_)
             {
-                // the render target first: setting it resets the viewport, which the state block then restores
-                if (hostTarget_)
-                    dev_->SetRenderTarget(0, hostTarget_.Get());
+                // Restore every slot, including empty ones, before applying the viewport from the state block.
+                for (DWORD i = 0; i < renderTargets_; ++i)
+                {
+                    if (i || hostTargets_[i])
+                        dev_->SetRenderTarget(i, hostTargets_[i].Get());
+                    hostTargets_[i] = nullptr;
+                }
                 dev_->SetDepthStencilSurface(hostDepth_.Get());
                 if (hostState_)
                     hostState_->Apply();
                 hostState_ = nullptr;
-                hostTarget_ = nullptr;
                 hostDepth_ = nullptr;
             }
         }
@@ -718,11 +727,8 @@ namespace esia::rhi::d3d9
             for (DWORD i = 0; i < kTextureSlots; ++i)
                 dev_->SetTexture(i, nullptr);
             dev_->SetTexture(D3DVERTEXTEXTURESAMPLER0, nullptr);
-            dev_->SetRenderTarget(0, t->surface.Get());   // also sets the viewport and scissor to the whole target
-            for (DWORD i = 1; i < renderTargets_; ++i)
-                dev_->SetRenderTarget(i, nullptr);
-            dev_->SetDepthStencilSurface(nullptr);
             pass_ = t;
+            BindPassTarget();
             ApplyPassState();
             dev_->BeginScene();
             inScene_ = true;
@@ -1132,6 +1138,15 @@ namespace esia::rhi::d3d9
             return created ? s : Shader();
         }
 
+        void BindPassTarget()
+        {
+            // Detach other surfaces before switching to a potentially different size or sample count.
+            dev_->SetDepthStencilSurface(nullptr);
+            for (DWORD i = 1; i < renderTargets_; ++i)
+                dev_->SetRenderTarget(i, nullptr);
+            dev_->SetRenderTarget(0, pass_->surface.Get());
+        }
+
         // Everything a pass relies on (and host callbacks may change).
         void ApplyPassState()
         {
@@ -1140,10 +1155,7 @@ namespace esia::rhi::d3d9
             if (!pass_)
                 return;
             if (touched)
-            {
-                dev_->SetRenderTarget(0, pass_->surface.Get());
-                dev_->SetDepthStencilSurface(nullptr);
-            }
+                BindPassTarget();
             dev_->SetStreamSourceFreq(0, 1);
             dev_->SetStreamSourceFreq(1, 1);
             const D3DVIEWPORT9 vp = {0, 0, (DWORD)pass_->desc.width, (DWORD)pass_->desc.height, 0.0f, 1.0f};
@@ -1298,7 +1310,8 @@ namespace esia::rhi::d3d9
         std::vector<Staging> staging_;   // UploadStaging
 
         ComPtr<IDirect3DStateBlock9> hostState_;
-        ComPtr<IDirect3DSurface9> hostTarget_, hostDepth_;
+        std::vector<ComPtr<IDirect3DSurface9>> hostTargets_;
+        ComPtr<IDirect3DSurface9> hostDepth_;
 
         // this frame
         std::uint64_t frame_ = 0;

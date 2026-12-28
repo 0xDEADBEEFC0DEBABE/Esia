@@ -227,6 +227,67 @@ ESIA_TEST(FreeType, BreaksLinesAndTrims)
     ESIA_CHECK(f.ts->Measure(fr, "short", 120.0f, text::TextFlags_Ellipsis).size.x == f.ts->Measure(fr, "short").size.x);
 }
 
+ESIA_TEST(FreeType, EllipsisNeedsRoomForTheDots)
+{
+    Fixture f;
+    const text::FontId karla = f.ts->AddFontFile((kFonts + "/Karla-Regular.ttf").c_str());
+    ESIA_CHECK(karla != 0);
+    auto check = [&](text::FontRef fr, const char* suffix, std::size_t count) {
+        const auto dots = f.ts->Measure(fr, suffix);
+        const float width = dots.size.x;
+        // A measured box can lose a bit when expressed as two floating-point coordinates.
+        const float rounded = std::nextafter(width, 0.0f);
+        for (float limit : {1.0f, width - 0.25f, rounded, width, width + 0.25f})
+        {
+            DrawList dl = NewList();
+            const auto m = f.ts->Measure(fr, "Title", limit, text::TextFlags_Ellipsis);
+            ESIA_CHECK(m.lines == 1 && m.size.y == dots.size.y);
+            ESIA_CHECK_NEAR(m.size.x, limit < rounded ? 0.0f : width, 1e-4f);
+            const Vec2 size = f.ts->Draw(dl, fr, Vec2(), Color::Black(), "Title", limit, text::TextFlags_Ellipsis);
+            ESIA_CHECK(size == m.size);
+            ESIA_CHECK(Quads(dl).size() == (limit < rounded ? 0u : count));
+        }
+    };
+    for (const auto& rendering : {text::TextRendering::Design(), text::TextRendering::Crisp()})
+    {
+        f.ts->SetRendering(rendering);
+        for (float scale : {1.0f, 1.25f, 1.5f})
+        {
+            f.ts->NewFrame({scale});
+            check({f.droid, 16.0f}, "\xE2\x80\xA6", 1);
+            check({karla, 15.0f}, "...", 3);   // no U+2026 in Karla
+        }
+    }
+}
+
+ESIA_TEST(FreeType, EllipsisStopsAtFirstHardBreak)
+{
+    Fixture f;
+    const text::FontRef fr{f.droid, 16.0f};
+    const auto dots = f.ts->Measure(fr, "\xE2\x80\xA6");
+    const float width = f.ts->Measure(fr, "one").size.x + dots.size.x;
+    for (const char* br : {"\n", "\r", "\r\n", "\xE2\x80\xA8", "\xE2\x80\xA9"})
+    {
+        const std::string label = std::string("one") + br + "two";
+        ESIA_CHECK(f.ts->Measure(fr, label, 96).lines == 2);   // ordinary paragraphs still break
+        for (float limit : {0.0f, 96.0f, width, dots.size.x, 1.0f})
+        {
+            const auto m = f.ts->Measure(fr, label, limit, text::TextFlags_Ellipsis);
+            ESIA_CHECK(m.lines == 1 && m.size.y == dots.size.y);
+            const bool empty = limit == 1.0f;
+            ESIA_CHECK_NEAR(m.size.x, empty ? 0.0f : limit == dots.size.x ? dots.size.x : width, 1e-4f);
+            DrawList dl = NewList();
+            ESIA_CHECK(f.ts->Draw(dl, fr, Vec2(), Color::Black(), label, limit, text::TextFlags_Ellipsis) == m.size);
+            const auto quads = Quads(dl);
+            ESIA_CHECK(quads.size() == (empty ? 0u : limit == dots.size.x ? 1u : 4u));
+            for (const Quad& q : quads)
+                ESIA_CHECK(q.r.max.y <= m.size.y);
+        }
+    }
+    ESIA_CHECK(f.ts->Measure(fr, "\ntext", 96, text::TextFlags_Ellipsis).size == dots.size);
+    ESIA_CHECK_NEAR(f.ts->Measure(fr, "one  \r\n", 96, text::TextFlags_Ellipsis).size.x, width, 1e-4f);
+}
+
 ESIA_TEST(FreeType, AlignsLinesInTheColumn)
 {
     Fixture f;
@@ -644,6 +705,76 @@ ESIA_TEST(FreeType, CachesLayoutsAndGlyphs)
     ESIA_CHECK(!changes.empty());
 }
 
+ESIA_TEST(FreeType, RecycledLayoutsStartEmptyAndAtRest)
+{
+    text::FreeTypeDesc desc;
+    desc.rendering.smoothMotion = true;
+    Fixture f(desc);
+    const text::FontRef fr{f.droid, 16.0f};
+    // Overflow the layout cache and let the unused entries age out. All the spare nodes have the same parameters.
+    {
+        DrawList dl = NewList();
+        for (int i = 0; i < 2048; ++i)
+            f.ts->Draw(dl, fr, Vec2(4, 4), Color::Black(), "Item " + std::to_string(i));
+    }
+    for (int i = 0; i < 150; ++i)
+        f.ts->NewFrame({});
+
+    const auto empty = f.ts->Measure(fr, "");
+    ESIA_CHECK(empty.layout != 0 && empty.size.x == 0 && empty.lines == 1 && empty.size.y > 0);
+    DrawList dl = NewList();
+    ESIA_CHECK(f.ts->Draw(dl, fr, Vec2(), Color::Black(), "") == empty.size);
+    ESIA_CHECK(Quads(dl).empty());
+
+    // The first draw of another new label must not inherit an evicted label's position.
+    std::vector<text::DrawNote> notes;
+    f.ts->SetDrawNotes(&notes);
+    f.ts->Draw(dl, fr, Vec2(40, 40), Color::Black(), "New label");
+    f.ts->SetDrawNotes(nullptr);
+    ESIA_CHECK(notes.size() == 1 && notes[0].rest == 1.0f);
+}
+
+ESIA_TEST(FreeType, ReplayChecksLeaveMotionUntouched)
+{
+    text::FreeTypeDesc desc;
+    desc.rendering.smoothMotion = true;
+    Fixture f(desc);
+    const text::FontRef fr{f.droid, 16.0f};
+    DrawList dl = NewList();
+    std::vector<text::DrawNote> notes;
+    f.ts->SetDrawNotes(&notes);
+    for (int i = 0; i < 16; ++i)
+    {
+        const Vec2 pos(10, 25.0f * (float)i);
+        const char* label = i % 2 ? "A" : "B";
+        f.ts->DrawOutline(dl, fr, pos, text::TextOutline{1, Color::White()}, label);
+        f.ts->Draw(dl, fr, pos, Color::Black(), label);
+    }
+    f.ts->SetDrawNotes(nullptr);
+    ESIA_CHECK(notes.size() == 32);
+    if (notes.size() != 32)
+        return;
+
+    // A late failure, followed by two successful checks, must consume no draws.
+    f.ts->NewFrame({});
+    auto moved = notes;
+    moved.back().pos.x += 50;
+    ESIA_CHECK(!f.ts->CanReplayDraws(moved));
+    ESIA_CHECK(!f.ts->ReplayDraws(moved));
+    ESIA_CHECK(f.ts->CanReplayDraws(notes));
+    ESIA_CHECK(f.ts->CanReplayDraws(notes));
+
+    // Split between the outline and fill of the fourth label. Each layout and draw kind has its own cursor.
+    const std::span<const text::DrawNote> all(notes);
+    ESIA_CHECK(f.ts->ReplayDraws(all.first(7)));
+    ESIA_CHECK(!f.ts->CanReplayDraws(all));
+    ESIA_CHECK(f.ts->CanReplayDraws(all.subspan(7)));
+    ESIA_CHECK(f.ts->ReplayDraws(all.subspan(7)));
+    ESIA_CHECK(!f.ts->CanReplayDraws(all.subspan(7)));
+    f.ts->NewFrame({});
+    ESIA_CHECK(f.ts->ReplayDraws(all));
+}
+
 ESIA_TEST(FreeType, AtlasStartsOverWhenFull)
 {
     text::FreeTypeDesc desc;
@@ -736,6 +867,45 @@ ESIA_TEST(FreeType, CaretStopsAtGraphemesWhereTheGlyphsAre)
         f.ts->CaretStops(fr, "fi", s);
         ESIA_CHECK(s.size() == 3 && std::fabs(s[1].x - s[2].x * 0.5f) < 1e-3f);
     }
+}
+
+ESIA_TEST(FreeType, CaretWrapAndTrimRespectExtendedGraphemes)
+{
+    Fixture f;
+    const text::FontRef fr{f.droid, 16.0f};
+    const auto check = [&](std::string_view value, std::vector<std::uint32_t> offsets) {
+        std::vector<text::CaretStop> stops;
+        f.ts->CaretStops(fr, value, stops);
+        std::vector<std::uint32_t> got;
+        for (const auto& s : stops)
+            got.push_back(s.offset);
+        ESIA_CHECK(got == offsets);
+    };
+    // Indic conjuncts with and without intervening extenders. A ZWNJ breaks the linker sequence.
+    const std::string joined = "\u0915\u094D\u200D\u0937";
+    check(joined, {0, 12});
+    check("\u0915\u093C\u094D\u0937", {0, 12});
+    check("\u0995\u09CD\u09B7", {0, 9});
+    check("\u0915\u094D\u200C\u0937", {0, 9, 12});
+    check("a\u094D\u0937", {0, 4, 7});
+    // A ZWJ between pictographs can be preceded by any number of Extend characters.
+    const std::string emoji = "\U0001F469\U0001F3FD\u200D\U0001F4BB";
+    const std::string separate = "a\u200D\U0001F643";
+    check(emoji, {0, 15});
+    check(separate, {0, 4, 8});
+    check("\U0001F1EF\U0001F1F5\U0001F1E6\U0001F1FA", {0, 8, 16});
+    check("\u0600a", {0, 3});   // a Prepend character
+
+    // One font without these glyphs: shaping can return several clusters per grapheme.
+    const float dots = f.ts->Measure(fr, "\u2026").size.x;
+    for (const std::string& s : {joined, emoji})
+    {
+        const float limit = f.ts->Measure(fr, s).size.x * 0.6f;
+        ESIA_CHECK(f.ts->Measure(fr, s, limit).lines == 1);
+        const auto trimmed = f.ts->Measure(fr, s + "MMMM", dots + limit, text::TextFlags_Ellipsis);
+        ESIA_CHECK_NEAR(trimmed.size.x, dots, 1e-4f);
+    }
+    ESIA_CHECK(f.ts->Measure(fr, separate, f.ts->Measure(fr, separate).size.x * 0.6f).lines == 2);
 }
 
 namespace

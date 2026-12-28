@@ -11,6 +11,7 @@
 #include "esia/text/freetype.hpp"
 #include "esia/text/system_fonts.hpp"
 #include "colr.hpp"
+#include "grapheme.hpp"
 #include "platform_face.hpp"
 #include "png.hpp"
 #include "esia/base/hash.hpp"
@@ -198,6 +199,7 @@ namespace esia::text
             std::uint16_t face = 0;
             hb_script_t script = HB_SCRIPT_COMMON;
             bool rtl = false;           // resolved direction
+            bool graphemeStart = false;
         };
 
         struct Run
@@ -328,6 +330,8 @@ namespace esia::text
                 std::vector<Motion> motion;
                 std::uint64_t frame = 0;   // of `count`
                 std::uint32_t count = 0;   // draws so far in that frame
+                std::uint32_t replayCount = 0;   // scratch for one CanReplayDraws call
+                std::uint64_t replayCheck = 0;
             };
             Draws fillDraws, outlineDraws;
         };
@@ -542,8 +546,12 @@ namespace esia::text
                     hb_buffer_destroy(buffer_);
             }
 
-            bool Init()
+            RasterParams FrameParams() const { return params_; }
+
+            bool Init(const RasterParams& params)
             {
+                params_ = params;
+                layoutPixelsPerUnit_ = params.pixelsPerUnit;
                 buffer_ = hb_buffer_create();
                 {
                     std::lock_guard<std::recursive_mutex> lock(shared_.ftMutex);
@@ -639,7 +647,7 @@ namespace esia::text
             // ---- draws done again (DrawNote)
             void SetDrawNotes(std::vector<DrawNote>* notes) override { notes_ = notes; }
 
-            std::uint64_t DrawGeneration() override { return serial_ << 32 | (drawGeneration_ & 0xFFFFFFFFu); }
+            std::uint64_t DrawGeneration() override { return drawGeneration_; }
 
             bool ReplayDraws(std::span<const DrawNote> notes) override
             {
@@ -666,18 +674,22 @@ namespace esia::text
 
             bool CanReplayDraws(std::span<const DrawNote> notes) override
             {
-                // Each draw as RestWeight would take it now: the next record of its layout this frame (after the notes
-                // before it of the same layout), seen, where it is, at rest.
-                for (std::size_t i = 0; i < notes.size(); ++i)
+                // Walk each layout's fill and outline records in draw order, starting after this frame's actual draws.
+                // Only the scratch counts advance here. A failed check leaves RestWeight's state untouched, and the
+                // next check gets fresh counts without clearing all the layouts or rescanning earlier notes.
+                const std::uint64_t check = ++replayCheck_;
+                for (const DrawNote& n : notes)
                 {
-                    const DrawNote& n = notes[i];
                     const SerialSlot& s = bySerial_[n.layout & (kSerialSlots - 1)];
                     if (n.layout == 0 || s.serial != n.layout || !rendering_.smoothMotion || !(n.rest >= 1.0f))
                         return false;
-                    const Layout::Draws& d = n.outline ? s.layout->outlineDraws : s.layout->fillDraws;
-                    std::size_t k = d.frame == frame_ ? d.count : 0;
-                    for (std::size_t j = 0; j < i; ++j)
-                        k += notes[j].layout == n.layout && notes[j].outline == n.outline;
+                    Layout::Draws& d = n.outline ? s.layout->outlineDraws : s.layout->fillDraws;
+                    if (d.replayCheck != check)
+                    {
+                        d.replayCheck = check;
+                        d.replayCount = d.frame == frame_ ? d.count : 0;
+                    }
+                    const std::size_t k = d.replayCount++;
                     if (k >= d.motion.size())
                         return false;
                     const Layout::Motion& m = d.motion[k];
@@ -916,7 +928,7 @@ namespace esia::text
                 if (bitmapFaces_ > 0)
                     bitmapLock.lock();   // a bitmap font changes while it is shaped (as in GetLayout)
                 Itemize((std::uint16_t)(font.id - 1), text);
-                Shape(text, font.size);
+                Shape(text, font.size, runs_, glyphs_);
                 BuildClusters(text);
                 // every glyph's left edge as PlaceLine puts it: the runs left to right, a right-to-left run reversed
                 glyphX_.assign(glyphs_.size(), 0.0f);
@@ -952,11 +964,10 @@ namespace esia::text
                         ++ci;
                     graphemes_.clear();
                     for (std::size_t k = ci; k < cps_.size() && cps_[k].offset < c.end; ++k)
-                        if (k == ci || GraphemeBreakBefore(k))
+                        if (cps_[k].graphemeStart)
                             graphemes_.push_back(cps_[k].offset);
                     const float n = (float)std::max<std::size_t>(graphemes_.size(), 1);
-                    // a cluster that continues a grapheme (a flag or a ZWJ sequence the font has no glyph for) is no stop
-                    for (std::size_t j = GraphemeBreakBefore(ci) ? 0 : 1; j < graphemes_.size(); ++j)
+                    for (std::size_t j = 0; j < graphemes_.size(); ++j)
                     {
                         const float t = (float)j / n;
                         out.push_back({graphemes_[j], rtl ? x1 - (x1 - x0) * t : x0 + (x1 - x0) * t});
@@ -964,58 +975,6 @@ namespace esia::text
                     endX = rtl ? x0 : x1;   // after the last cluster: its trailing edge
                 }
                 out.push_back({(std::uint32_t)text.size(), endX});
-            }
-
-            // Grapheme cluster boundaries (UAX #29) inside a shaped cluster, the rules a caret needs: CR LF stays whole;
-            // marks, ZWJ / ZWNJ, emoji modifiers and tags extend the character before; a pictograph after ZWJ joins
-            // it; regional indicators pair; Hangul jamo form syllables; a consonant after a virama joins the conjunct.
-            // Clusters themselves are whole graphemes (HarfBuzz merges them), so this only splits ligatures.
-            bool GraphemeBreakBefore(std::size_t i) const
-            {
-                if (i == 0 || i >= cps_.size())
-                    return true;
-                const char32_t prev = cps_[i - 1].c, cur = cps_[i].c;
-                if (prev == U'\r' && cur == U'\n')
-                    return false;
-                if (IsControl32(prev) || IsControl32(cur))
-                    return true;
-                const hb_unicode_general_category_t gc = hb_unicode_general_category(unicode_, cur);
-                if (gc == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK || gc == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK ||
-                    gc == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK || cur == 0x200C || cur == 0x200D || (cur >= 0x1F3FB && cur <= 0x1F3FF) ||
-                    (cur >= 0xE0020 && cur <= 0xE007F))
-                    return false;
-                if (prev == 0x200D && (gc == HB_UNICODE_GENERAL_CATEGORY_OTHER_SYMBOL || (cur >= 0x1F000 && cur <= 0x1FAFF)))
-                    return false;
-                if (IsRegionalIndicator(cur) && IsRegionalIndicator(prev))
-                {
-                    std::size_t run = 0;
-                    for (std::size_t k = i; k > 0 && IsRegionalIndicator(cps_[k - 1].c); --k)
-                        ++run;
-                    return run % 2 == 0;
-                }
-                const int hp = HangulKind(prev), hc = HangulKind(cur);
-                if ((hp == kHangulL && hc != 0 && hc != kHangulT) || ((hp == kHangulV || hp == kHangulLV) && (hc == kHangulV || hc == kHangulT)) ||
-                    ((hp == kHangulT || hp == kHangulLVT) && hc == kHangulT))
-                    return false;
-                if (hb_unicode_combining_class(unicode_, prev) == HB_UNICODE_COMBINING_CLASS_VIRAMA && gc == HB_UNICODE_GENERAL_CATEGORY_OTHER_LETTER)
-                    return false;
-                return true;
-            }
-
-            static bool IsControl32(char32_t c) { return c < 0x20 || (c >= 0x7F && c < 0xA0) || c == 0x2028 || c == 0x2029; }
-            static bool IsRegionalIndicator(char32_t c) { return c >= 0x1F1E6 && c <= 0x1F1FF; }
-            static constexpr int kHangulL = 1, kHangulV = 2, kHangulT = 3, kHangulLV = 4, kHangulLVT = 5;
-            static int HangulKind(char32_t c)
-            {
-                if ((c >= 0x1100 && c <= 0x115F) || (c >= 0xA960 && c <= 0xA97C))
-                    return kHangulL;
-                if ((c >= 0x1160 && c <= 0x11A7) || (c >= 0xD7B0 && c <= 0xD7C6))
-                    return kHangulV;
-                if ((c >= 0x11A8 && c <= 0x11FF) || (c >= 0xD7CB && c <= 0xD7FB))
-                    return kHangulT;
-                if (c >= 0xAC00 && c <= 0xD7A3)
-                    return (c - 0xAC00) % 28 == 0 ? kHangulLV : kHangulLVT;
-                return 0;
             }
 
             // ------------------------------------------------------------------ layout and drawing
@@ -2034,14 +1993,14 @@ namespace esia::text
                         auto node = std::move(spareLayouts_.back());
                         spareLayouts_.pop_back();
                         node.key() = key;
-                        node.mapped().text.clear();
                         it = layouts_.insert(std::move(node)).position;
                     }
                     else
                         it = layouts_.try_emplace(key).first;
                 }
                 Layout& layout = it->second;
-                if (layout.text != text || std::memcmp(layout.params, params, sizeof(params)) != 0)
+                // A new or evicted node has no serial. Its storage may still match the request, even an empty string.
+                if (layout.metrics.layout == 0 || layout.text != text || std::memcmp(layout.params, params, sizeof(params)) != 0)
                 {
                     // new, or a hash collision: (re)build in place
                     layout.text.assign(text);
@@ -2052,7 +2011,13 @@ namespace esia::text
                     for (Layout::QuadSet* s : {&layout.fill, &layout.outline, &layout.moving, &layout.movingOutline})
                     {
                         s->generation = s->slotGeneration = s->classGeneration = 0;
+                        s->misses = 0;
                         s->classScore = 0;
+                    }
+                    for (Layout::Draws* d : {&layout.fillDraws, &layout.outlineDraws})
+                    {
+                        d->motion.clear();
+                        d->count = 0;
                     }
                     Forget(layout);   // (before BuildLayout, which sets its metrics)
                     {
@@ -2081,8 +2046,8 @@ namespace esia::text
                 // one line box for every line, from the requested font (WGT's uniform line spacing)
                 const float lineHeight = (pf.ascent + pf.descent + pf.gap) * k;
                 const float baseline = (pf.ascent + pf.gap * 0.5f) * k;
-                const bool ellipsis = (flags & TextFlags_Ellipsis) != 0 && wrapWidth > 0.0f;
-                const float maxWidth = wrapWidth > 0.0f && !ellipsis ? wrapWidth : std::numeric_limits<float>::infinity();
+                const bool ellipsis = (flags & TextFlags_Ellipsis) != 0;
+                const float maxWidth = wrapWidth > 0.0f ? wrapWidth : std::numeric_limits<float>::infinity();
 
                 lineInfo_.clear();
                 for (std::size_t p = 0;;)
@@ -2104,7 +2069,21 @@ namespace esia::text
                         }
                         ++q;
                     }
-                    LayoutParagraph(primary, font.size, text.substr(p, q - p), maxWidth, ellipsis ? wrapWidth : 0.0f, lineHeight, baseline, layout);
+                    const std::string_view para = text.substr(p, q - p);
+                    Itemize(primary, para);
+                    Shape(para, font.size, runs_, glyphs_);
+                    BuildClusters(para);
+                    if (ellipsis)
+                    {
+                        // A hard break truncates even a short title. Never lay out the hidden paragraphs.
+                        Line line{0, (std::uint32_t)clusters_.size(), false};
+                        Trim(line, maxWidth, primary, font.size, next != std::string_view::npos);
+                        PlaceLine(line, baseline, layout);
+                        break;
+                    }
+                    BreakLines(maxWidth);
+                    for (const Line& line : lines_)
+                        PlaceLine(line, baseline + lineHeight * (float)lineInfo_.size(), layout);
                     if (next == std::string_view::npos)
                         break;
                     p = next;
@@ -2134,32 +2113,19 @@ namespace esia::text
                                                   [this](const PlacedGlyph& g) { return g.glyph != kNoGlyph && faces_[g.face]->bitmap; });
             }
 
-            void LayoutParagraph(std::uint16_t primary, float size, std::string_view para, float maxWidth, float trimWidth, float lineHeight,
-                                 float baseline, Layout& layout)
-            {
-                Itemize(primary, para);
-                Shape(para, size);
-                BuildClusters(para);
-                BreakLines(maxWidth);
-                for (Line& line : lines_)
-                {
-                    if (trimWidth > 0.0f)
-                        Trim(line, trimWidth, primary, size);
-                    PlaceLine(line, baseline + lineHeight * (float)lineInfo_.size(), layout);
-                }
-            }
-
             // Code points with a font and a script each, then runs of one font and one script.
             void Itemize(std::uint16_t primary, std::string_view para)
             {
                 cps_.clear();
                 runs_.clear();
+                detail::GraphemeState grapheme;
                 int previous = -1, cjk = -1;
                 for (std::size_t i = 0; i < para.size();)
                 {
                     CodePoint cp;
                     cp.offset = (std::uint32_t)i;
                     cp.c = DecodeUtf8(para, i);
+                    cp.graphemeStart = grapheme.BreakBefore(cp.c);
                     cp.face = PickFace(primary, cp.c, previous, cjk);
                     previous = cp.face;
                     if (cp.face != primary && IsCjk(cp.c))
@@ -2254,16 +2220,19 @@ namespace esia::text
                 }
             }
 
-            // HarfBuzz per run, in design units; glyphs_ in logical order (right-to-left runs reversed back).
-            void Shape(std::string_view para, float size)
+            // HarfBuzz per run, in design units; glyphs in logical order (right-to-left runs reversed back).
+            void Shape(std::string_view para, float size, std::span<const Run> runs, std::vector<RunGlyph>& glyphs)
             {
-                glyphs_.clear();
-                for (std::uint32_t r = 0; r < (std::uint32_t)runs_.size(); ++r)
+                glyphs.clear();
+                for (std::uint32_t r = 0; r < (std::uint32_t)runs.size(); ++r)
                 {
-                    const Run& run = runs_[r];
+                    const Run& run = runs[r];
                     const float runSize = Snapped(run.face, size);   // before shaping: a bitmap font's strike
                     const Face& face = *faces_[run.face];
                     hb_buffer_clear_contents(buffer_);
+                    // Preserve character-level clusters for our paragraph-wide grapheme boundaries.
+                    // Actual ligatures still share a cluster and are never split across lines.
+                    hb_buffer_set_cluster_level(buffer_, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
                     // the whole paragraph goes in as context: shaping across run boundaries (Arabic joining) sees it
                     hb_buffer_add_utf8(buffer_, para.data(), (int)para.size(), run.begin, (int)(run.end - run.begin));
                     hb_buffer_set_direction(buffer_, run.rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
@@ -2284,7 +2253,7 @@ namespace esia::text
                     // shaping added (kerning, marks), rounded to whole pixels too
                     const bool hinted = HintedAdvances() && face.ft && !face.platform && !face.bitmap && !face.colorStrikes;
                     const float ppu = params_.pixelsPerUnit, ppem = runSize * ppu;
-                    const std::size_t first = glyphs_.size();
+                    const std::size_t first = glyphs.size();
                     for (unsigned i = 0; i < n; ++i)
                     {
                         RunGlyph g;
@@ -2311,10 +2280,10 @@ namespace esia::text
                             if (hinted)
                                 g.advance = std::round(g.advance * ppu) / ppu;
                         }
-                        glyphs_.push_back(g);
+                        glyphs.push_back(g);
                     }
                     if (run.rtl)
-                        std::reverse(glyphs_.begin() + (std::ptrdiff_t)first, glyphs_.end());
+                        std::reverse(glyphs.begin() + (std::ptrdiff_t)first, glyphs.end());
                 }
             }
 
@@ -2341,7 +2310,18 @@ namespace esia::text
                     c.space = true;
                     for (std::size_t k = ci; k < cps_.size() && cps_[k].offset < c.end; ++k)
                         c.space = c.space && IsBreakingSpace(cps_[k].c);
-                    clusters_.push_back(c);
+                    // HarfBuzz may split a grapheme across fallback fonts, script runs, or missing
+                    // glyphs. Keep all its parts together for emergency wrapping and ellipsis too.
+                    if (ci < cps_.size() && !cps_[ci].graphemeStart && !clusters_.empty())
+                    {
+                        Cluster& first = clusters_.back();
+                        first.end = c.end;
+                        first.g1 = c.g1;
+                        first.advance += c.advance;
+                        first.space = first.space && c.space;
+                    }
+                    else
+                        clusters_.push_back(c);
                 }
             }
 
@@ -2397,37 +2377,20 @@ namespace esia::text
             // U+2026 (or "..." when no font has it) into ellipsis_; returns its advance.
             float ShapeEllipsis(std::uint16_t primary, float size)
             {
-                ellipsis_.clear();
-                std::uint16_t face = PickFace(primary, 0x2026, -1);
+                const std::uint16_t face = PickFace(primary, 0x2026, -1);
                 const bool single = faces_[face]->Has(0x2026);
-                if (!single)
-                    face = primary;
-                const float faceSize = Snapped(face, size);
-                const Face& f = *faces_[face];
-                hb_buffer_clear_contents(buffer_);
-                hb_buffer_add_utf8(buffer_, single ? "\xE2\x80\xA6" : "...", -1, 0, -1);
-                hb_buffer_guess_segment_properties(buffer_);
-                hb_shape(f.hb, buffer_, nullptr, 0);
-                unsigned n = 0;
-                const hb_glyph_info_t* info = hb_buffer_get_glyph_infos(buffer_, &n);
-                const hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(buffer_, nullptr);
-                const float k = faceSize / f.upem;
+                // Use the same hinted advances and pixel density as Measure, keeping the paragraph's runs intact.
+                const std::string_view dots = single ? "\xE2\x80\xA6" : "...";
+                const Run run{0, (std::uint32_t)dots.size(), single ? face : primary};
+                Shape(dots, size, {&run, 1}, ellipsis_);
                 float advance = 0.0f;
-                for (unsigned i = 0; i < n; ++i)
-                {
-                    RunGlyph g;
-                    g.face = face;
-                    g.glyph = (std::uint16_t)info[i].codepoint;
-                    g.advance = (float)pos[i].x_advance * k;
-                    g.offset = Vec2((float)pos[i].x_offset * k, -(float)pos[i].y_offset * k);
-                    ellipsis_.push_back(g);
+                for (const RunGlyph& g : ellipsis_)
                     advance += g.advance;
-                }
                 return advance;
             }
 
-            // Cuts a line wider than `maxWidth` so that it fits with an ellipsis after it (spaces before it go).
-            void Trim(Line& line, float maxWidth, std::uint16_t primary, float size)
+            // Fit the first line and its ellipsis within maxWidth, dropping spaces before the dots.
+            void Trim(Line& line, float maxWidth, std::uint16_t primary, float size, bool hardBreak)
             {
                 float w = 0.0f, ink = 0.0f;
                 for (std::uint32_t c = line.c0; c < line.c1; ++c)
@@ -2439,12 +2402,17 @@ namespace esia::text
                 // a box exactly as wide as the measured text arrives through a rectangle ((x + w) - x): float rounding
                 // can take a fraction of a pixel off, which must not cost the text its last letters
                 constexpr float kSlack = 1.0f / 64.0f;
-                if (ink <= maxWidth + kSlack)
+                if (!hardBreak && ink <= maxWidth + kSlack)
                     return;
                 const float avail = maxWidth - ShapeEllipsis(primary, size);
+                if (avail < -kSlack)
+                {
+                    line.c1 = line.c0;   // keep the line box, but even the ellipsis would overrun it
+                    return;
+                }
                 std::uint32_t k = line.c0;
                 w = 0.0f;
-                while (k < line.c1 && w + clusters_[k].advance <= avail)
+                while (k < line.c1 && w + clusters_[k].advance <= avail + kSlack)
                     w += clusters_[k++].advance;
                 while (k > line.c0 && clusters_[k - 1].space)
                     --k;
@@ -3215,8 +3183,11 @@ namespace esia::text
                 Layout* layout = nullptr;
             };
             std::array<SerialSlot, kSerialSlots> bySerial_{};
+            std::uint64_t replayCheck_ = 0;
             std::vector<DrawNote>* notes_ = nullptr;
-            std::uint64_t drawGeneration_ = 1;
+            // Layout and motion state belong to one worker. Releasing it invalidates prepared
+            // measurements and replays even when its replacement reuses the same storage.
+            std::uint64_t drawGeneration_ = (NextSerial() << 32) | 1u;
             std::uint64_t lastResets_[3] = {};
             bool wholePixelPens_ = false;   // the outlines are hinted across too (vertical stems), or the advances: pens on whole pixels
             std::unordered_map<std::uint64_t, int, IntHash> hintedAdvanceCache_;   // face, glyph, 26.6 ppem -> pixels
@@ -3326,7 +3297,19 @@ namespace esia::text
                 std::lock_guard<std::mutex> lock(slotsMutex_);
                 for (std::unique_ptr<Slot>& slot : slots_)
                     if (slot->thread == me)
-                        Free(*slot);
+                    {
+                        // Drop layouts and scratch immediately. The calling thread can resume the same
+                        // batch through a queue, even after the TLS entry has been displaced.
+                        if (slot->worker && InThreadBatch())
+                        {
+                            slot->resume = slot->worker->FrameParams();
+                            slot->resumeEpoch = ThreadBatchEpoch();
+                        }
+                        if (!InThreadBatch())
+                            slot->thread = 0;
+                        slot->worker.reset();
+                        return;
+                    }
             }
 
         private:
@@ -3334,6 +3317,8 @@ namespace esia::text
             {
                 std::unique_ptr<FreeTypeTextSystem> worker;
                 std::uint64_t thread = 0;   // CurrentThreadToken of its thread; 0: free (slotsMutex_)
+                RasterParams resume;
+                std::uint64_t resumeEpoch = 0;
             };
 
             // The calling thread's worker. A thread's entry can only go stale through its own ReleaseThread, which clears
@@ -3380,7 +3365,12 @@ namespace esia::text
                 for (std::unique_ptr<Slot>& slot : slots_)
                 {
                     if (slot->thread == me)
-                        return *slot;   // (an entry the cache let go)
+                    {
+                        // Do not call NewFrame here: that would end the thread's batch and release its pins.
+                        if (!slot->worker)
+                            slot->worker = NewWorker(InThreadBatch() && slot->resumeEpoch == ThreadBatchEpoch() ? slot->resume : RasterParams{});
+                        return *slot;
+                    }
                     if (slot->thread == 0 && !free)
                         free = slot.get();
                 }
@@ -3388,35 +3378,32 @@ namespace esia::text
                     for (std::unique_ptr<Slot>& slot : slots_)
                         if (!ThreadAlive(slot->thread))
                         {
-                            Free(*slot);   // its thread has ended
+                            slot->worker.reset();   // its thread has ended
                             free = slot.get();
                             break;
                         }
                 if (!free)
                     free = &NewSlot();
+                else if (!free->worker)
+                    free->worker = NewWorker({});
                 free->thread = me;
                 return *free;
+            }
+
+            std::unique_ptr<FreeTypeTextSystem> NewWorker(const RasterParams& params)
+            {
+                auto worker = std::make_unique<FreeTypeTextSystem>(shared_);
+                if (!worker->Init(params))
+                    throw std::bad_alloc();
+                return worker;
             }
 
             Slot& NewSlot()
             {
                 auto slot = std::make_unique<Slot>();
-                slot->worker = std::make_unique<FreeTypeTextSystem>(shared_);
-                if (!slot->worker->Init())
-                    throw std::bad_alloc();
+                slot->worker = NewWorker({});
                 slots_.push_back(std::move(slot));
                 return *slots_.back();
-            }
-
-            // A slot back to the pool with a fresh worker (layouts, scratch): the thread that had it ended, or cleared its
-            // own entry (ReleaseThread)
-            void Free(Slot& slot)
-            {
-                slot.thread = 0;
-                auto worker = std::make_unique<FreeTypeTextSystem>(shared_);
-                if (!worker->Init())
-                    throw std::bad_alloc();
-                slot.worker = std::move(worker);
             }
 
             SharedText shared_;

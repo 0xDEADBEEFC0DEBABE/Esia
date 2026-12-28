@@ -90,6 +90,26 @@ namespace esia::rhi::opengl
         auto has = [&](const char* name) { return extra && ext.count(name) != 0; };
         const bool khrDebug = (desc_.es ? v >= 32 : v >= 43) || ext.count("GL_KHR_debug");
 
+        // GL 3.3 already has per-buffer enables and color masks. Independent factors and equations
+        // arrived later. GLES has both together, either via an extension or in ES 3.2.
+        const char* esIndexed = extra && v >= 32 ? "" : has("GL_EXT_draw_buffers_indexed") ? "EXT" :
+                                has("GL_OES_draw_buffers_indexed") ? "OES" : nullptr;
+        const char* glBlend = extra && v >= 40 ? "" : has("GL_ARB_draw_buffers_blend") ? "ARB" : nullptr;
+        if (!gl_.LoadDrawBufferState(desc_.es ? esIndexed : "", desc_.es ? esIndexed : glBlend))
+        {
+            error = "OpenGL indexed draw buffer state functions unavailable";
+            return false;
+        }
+        const char* viewportSuffix = desc_.es ? (has("GL_OES_viewport_array") ? "OES" : has("GL_NV_viewport_array") ? "NV" : nullptr)
+                                              : ((extra && v >= 41) || has("GL_ARB_viewport_array") ? "" : nullptr);
+        if (viewportSuffix && !gl_.LoadViewportState(viewportSuffix))
+        {
+            error = "OpenGL viewport array functions unavailable";
+            return false;
+        }
+        hasSampleMask_ = !desc_.es || (extra && v >= 31);
+        hasFixedRestart_ = desc_.es || (extra && v >= 43) || has("GL_ARB_ES3_compatibility");
+
         // optional entry points, by the name the version or extension defines
         if (desc_.es)
         {
@@ -350,8 +370,18 @@ namespace esia::rhi::opengl
             g.GetInteger64i_v(GL_UNIFORM_BUFFER_START, i, &s.uboStart[i]);
             g.GetInteger64i_v(GL_UNIFORM_BUFFER_SIZE, i, &s.uboSize[i]);
         }
-        g.GetIntegerv(GL_VIEWPORT, s.viewport);
-        g.GetIntegerv(GL_SCISSOR_BOX, s.scissor);
+        if (g.ViewportIndexedf)
+        {
+            g.GetFloati_v(GL_VIEWPORT, 0, s.indexedViewport);
+            g.GetIntegeri_v(GL_SCISSOR_BOX, 0, s.scissor);
+            s.scissorTest = g.IsEnabledi(GL_SCISSOR_TEST, 0);
+        }
+        else
+        {
+            g.GetIntegerv(GL_VIEWPORT, s.viewport);
+            g.GetIntegerv(GL_SCISSOR_BOX, s.scissor);
+            s.scissorTest = g.IsEnabled(GL_SCISSOR_TEST);
+        }
         if (!desc_.es)
             g.GetIntegerv(GL_POLYGON_MODE, s.polygonMode);
         g.GetFloatv(GL_COLOR_CLEAR_VALUE, s.clearColor);
@@ -362,13 +392,17 @@ namespace esia::rhi::opengl
         g.GetIntegerv(GL_BLEND_DST_ALPHA, &s.blendDstAlpha);
         g.GetIntegerv(GL_BLEND_EQUATION_RGB, &s.blendEqRgb);
         g.GetIntegerv(GL_BLEND_EQUATION_ALPHA, &s.blendEqAlpha);
-        s.blend = g.IsEnabled(GL_BLEND);
-        s.scissorTest = g.IsEnabled(GL_SCISSOR_TEST);
+        // Unindexed color mask, blend factor and equation getters return draw buffer zero.
+        s.blend = g.ColorMaski ? g.IsEnabledi(GL_BLEND, 0) : g.IsEnabled(GL_BLEND);
         s.depthTest = g.IsEnabled(GL_DEPTH_TEST);
         s.stencilTest = g.IsEnabled(GL_STENCIL_TEST);
         s.cullFace = g.IsEnabled(GL_CULL_FACE);
         s.rasterizerDiscard = g.IsEnabled(GL_RASTERIZER_DISCARD);
         s.alphaToCoverage = g.IsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        s.sampleCoverage = g.IsEnabled(GL_SAMPLE_COVERAGE);
+        s.sampleMask = hasSampleMask_ && g.IsEnabled(GL_SAMPLE_MASK);
+        s.primitiveRestart = !desc_.es && g.IsEnabled(GL_PRIMITIVE_RESTART);
+        s.fixedRestart = hasFixedRestart_ && g.IsEnabled(GL_PRIMITIVE_RESTART_FIXED_INDEX);
         s.multisample = !desc_.es && g.IsEnabled(GL_MULTISAMPLE);
         s.srgb = !desc_.es && g.IsEnabled(GL_FRAMEBUFFER_SRGB);
         const GLenum pack[4] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
@@ -410,8 +444,11 @@ namespace esia::rhi::opengl
         g.BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)s.readFbo);
         g.BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)s.drawFbo);
         g.BindRenderbuffer(GL_RENDERBUFFER, (GLuint)s.renderbuffer);
-        g.Viewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
-        g.Scissor(s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]);
+        if (g.ViewportIndexedf)
+            g.ViewportIndexedf(0, s.indexedViewport[0], s.indexedViewport[1], s.indexedViewport[2], s.indexedViewport[3]);
+        else
+            g.Viewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
+        ScissorBox(s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]);
         if (!desc_.es)
         {
             g.PolygonMode(GL_FRONT_AND_BACK, (GLenum)s.polygonMode[0]);
@@ -419,16 +456,23 @@ namespace esia::rhi::opengl
             enable(GL_FRAMEBUFFER_SRGB, s.srgb);
         }
         g.ClearColor(s.clearColor[0], s.clearColor[1], s.clearColor[2], s.clearColor[3]);
-        g.ColorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
-        g.BlendFuncSeparate((GLenum)s.blendSrcRgb, (GLenum)s.blendDstRgb, (GLenum)s.blendSrcAlpha, (GLenum)s.blendDstAlpha);
-        g.BlendEquationSeparate((GLenum)s.blendEqRgb, (GLenum)s.blendEqAlpha);
-        enable(GL_BLEND, s.blend);
-        enable(GL_SCISSOR_TEST, s.scissorTest);
+        ColorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
+        BlendFactors((GLenum)s.blendSrcRgb, (GLenum)s.blendDstRgb, (GLenum)s.blendSrcAlpha, (GLenum)s.blendDstAlpha);
+        BlendEquation((GLenum)s.blendEqRgb, (GLenum)s.blendEqAlpha);
+        BlendEnabled(s.blend);
+        ScissorEnabled(s.scissorTest);
         enable(GL_DEPTH_TEST, s.depthTest);
         enable(GL_STENCIL_TEST, s.stencilTest);
         enable(GL_CULL_FACE, s.cullFace);
         enable(GL_RASTERIZER_DISCARD, s.rasterizerDiscard);
         enable(GL_SAMPLE_ALPHA_TO_COVERAGE, s.alphaToCoverage);
+        enable(GL_SAMPLE_COVERAGE, s.sampleCoverage);
+        if (hasSampleMask_)
+            enable(GL_SAMPLE_MASK, s.sampleMask);
+        if (!desc_.es)
+            enable(GL_PRIMITIVE_RESTART, s.primitiveRestart);
+        if (hasFixedRestart_)
+            enable(GL_PRIMITIVE_RESTART_FIXED_INDEX, s.fixedRestart);
         const GLenum pack[4] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS};
         const GLenum unpack[4] = {GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SKIP_PIXELS};
         for (int i = 0; i < 4; ++i)
@@ -456,13 +500,19 @@ namespace esia::rhi::opengl
         g.Disable(GL_CULL_FACE);
         g.Disable(GL_RASTERIZER_DISCARD);
         g.Disable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        g.Disable(GL_SAMPLE_COVERAGE);
+        if (hasSampleMask_)
+            g.Disable(GL_SAMPLE_MASK);
+        if (hasFixedRestart_)
+            g.Disable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
         if (!desc_.es)
         {
+            g.Disable(GL_PRIMITIVE_RESTART);
             g.Enable(GL_MULTISAMPLE);
             g.PolygonMode(GL_FRONT_AND_BACK, GL_FILL);
         }
-        g.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        g.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        BlendEquation(GL_FUNC_ADD, GL_FUNC_ADD);
         g.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         g.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
         for (GLenum p : {GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, GL_PACK_SKIP_PIXELS, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SKIP_PIXELS})
@@ -523,11 +573,37 @@ namespace esia::rhi::opengl
         frameState_.savedUnits |= 1u << unit;
     }
 
+    // Only viewport zero is used by Esia. Global state setters would also change every other
+    // viewport, including during a clear, a blit or a resource operation outside a frame.
+    void GlDevice::FullViewport(int width, int height)
+    {
+        if (gl_.ViewportIndexedf)
+            gl_.ViewportIndexedf(0, 0, 0, (float)width, (float)height);
+        else
+            gl_.Viewport(0, 0, width, height);
+    }
+
+    void GlDevice::ScissorBox(int x, int y, int width, int height)
+    {
+        if (gl_.ScissorIndexed)
+            gl_.ScissorIndexed(0, x, y, width, height);
+        else
+            gl_.Scissor(x, y, width, height);
+    }
+
+    void GlDevice::ScissorEnabled(bool on)
+    {
+        if (gl_.ScissorIndexed)
+            (on ? gl_.Enablei : gl_.Disablei)(GL_SCISSOR_TEST, 0);
+        else
+            (on ? gl_.Enable : gl_.Disable)(GL_SCISSOR_TEST);
+    }
+
     void GlDevice::SetScissorTest(bool on)
     {
         if (scissorTest_ != (int)on)
         {
-            on ? gl_.Enable(GL_SCISSOR_TEST) : gl_.Disable(GL_SCISSOR_TEST);
+            ScissorEnabled(on);
             scissorTest_ = on;
         }
     }
@@ -542,6 +618,40 @@ namespace esia::rhi::opengl
         }
     }
 
+    // Esia writes only draw buffer zero. Global setters would also overwrite the host's other
+    // buffers, even when the framebuffer currently bound has just one color attachment.
+    void GlDevice::BlendEnabled(bool enabled)
+    {
+        if (gl_.ColorMaski)
+            (enabled ? gl_.Enablei : gl_.Disablei)(GL_BLEND, 0);
+        else
+            (enabled ? gl_.Enable : gl_.Disable)(GL_BLEND);
+    }
+
+    void GlDevice::BlendFactors(GLenum srcRgb, GLenum dstRgb, GLenum srcAlpha, GLenum dstAlpha)
+    {
+        if (gl_.BlendFuncSeparatei)
+            gl_.BlendFuncSeparatei(0, srcRgb, dstRgb, srcAlpha, dstAlpha);
+        else
+            gl_.BlendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha);
+    }
+
+    void GlDevice::BlendEquation(GLenum rgb, GLenum alpha)
+    {
+        if (gl_.BlendEquationSeparatei)
+            gl_.BlendEquationSeparatei(0, rgb, alpha);
+        else
+            gl_.BlendEquationSeparate(rgb, alpha);
+    }
+
+    void GlDevice::ColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
+    {
+        if (gl_.ColorMaski)
+            gl_.ColorMaski(0, r, g, b, a);
+        else
+            gl_.ColorMask(r, g, b, a);
+    }
+
     void GlDevice::SetBlend(BlendMode mode)
     {
         if (blend_ == (int)mode)
@@ -549,13 +659,13 @@ namespace esia::rhi::opengl
         blend_ = (int)mode;
         switch (mode)
         {
-        case BlendMode::Opaque: gl_.Disable(GL_BLEND); return;
-        case BlendMode::Straight: gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
-        case BlendMode::Premultiplied: gl_.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
+        case BlendMode::Opaque: BlendEnabled(false); return;
+        case BlendMode::Straight: BlendFactors(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
+        case BlendMode::Premultiplied: BlendFactors(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); break;
         // rgb: src0 * src1 + dst * (1 - src1); alpha: src0.a (= 1) * src1.a + dst * (1 - src1.a)
-        case BlendMode::DualSourceLcd: gl_.BlendFuncSeparate(GL_SRC1_COLOR, GL_ONE_MINUS_SRC1_COLOR, GL_SRC1_ALPHA, GL_ONE_MINUS_SRC1_ALPHA); break;
+        case BlendMode::DualSourceLcd: BlendFactors(GL_SRC1_COLOR, GL_ONE_MINUS_SRC1_COLOR, GL_SRC1_ALPHA, GL_ONE_MINUS_SRC1_ALPHA); break;
         }
-        gl_.Enable(GL_BLEND);
+        BlendEnabled(true);
     }
 
     void GlDevice::UseProgram(GLuint program)
@@ -645,7 +755,10 @@ namespace esia::rhi::opengl
         const std::size_t pitch = rowPitch > 0 ? (std::size_t)rowPitch : row;
         const auto* src = static_cast<const std::uint8_t*>(data);
         std::vector<std::uint8_t>& packed = uploadRows_;
-        if (t.bottomUp || IsBgra(t.desc.format) || pitch != row)
+        // The backdrop copy starts as a screenful of zeros. Tight, identical rows already have the
+        // right order either way, so avoid allocating a second full-size image for this upload.
+        const bool repack = IsBgra(t.desc.format) || pitch != row;
+        if (repack || (t.bottomUp && h > 1 && std::memcmp(src, src + row, row * (std::size_t)(h - 1)) != 0))
         {
             packed.resize(row * (std::size_t)h);
             for (int r = 0; r < h; ++r)
@@ -658,7 +771,7 @@ namespace esia::rhi::opengl
             }
             src = packed.data();
         }
-        const int glY = t.bottomUp ? t.desc.height - (y + h) : y;
+        const int glY = t.RowStart(y, h);
         BindUnit(kScratchUnit, t.tex);
         gl_.TexSubImage2D(GL_TEXTURE_2D, 0, x, glY, w, h, fi.format, fi.type, src);
     }
@@ -1024,9 +1137,9 @@ namespace esia::rhi::opengl
     {
         EnsureFixedState();
         BindFramebuffer(GL_FRAMEBUFFER, pass_->fbo);
-        gl_.Viewport(0, 0, pass_->desc.width, pass_->desc.height);
+        FullViewport(pass_->desc.width, pass_->desc.height);
         SetScissorTest(true);
-        gl_.Scissor(0, 0, pass_->desc.width, pass_->desc.height);
+        ScissorBox(0, 0, pass_->desc.width, pass_->desc.height);
         SetSrgbWrite(IsSrgb(pass_->desc.format));
     }
 
@@ -1058,7 +1171,7 @@ namespace esia::rhi::opengl
             return;
         if (hostTouched_)
             RestorePassState();
-        gl_.Scissor(r.x0, pass_->desc.height - r.y1, std::max(r.Width(), 0), std::max(r.Height(), 0));
+        ScissorBox(r.x0, pass_->desc.height - r.y1, std::max(r.Width(), 0), std::max(r.Height(), 0));
     }
 
     // Every call gives the slot's uniform buffer a new store with glBufferData (orphaning): the driver keeps the old
@@ -1228,9 +1341,12 @@ namespace esia::rhi::opengl
         SetSrgbWrite(IsSrgb(src.desc.format) && IsSrgb(dst.desc.format));
         BindFramebuffer(GL_READ_FRAMEBUFFER, src.fbo);
         BindFramebuffer(GL_DRAW_FRAMEBUFFER, dst.fbo);
-        const int sy0 = src.bottomUp ? src.desc.height - r.y1 : r.y0;
-        const int dy0 = dst.bottomUp ? dst.desc.height - (dstY + r.Height()) : dstY;
-        gl_.BlitFramebuffer(r.x0, sy0, r.x1, sy0 + r.Height(), dstX, dy0, dstX + r.Width(), dy0 + r.Height(), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        // Reverse only the copied rows. Changing the destination's row order would flip its untouched pixels.
+        int sy0 = src.RowStart(r.y0, r.Height()), sy1 = sy0 + r.Height();
+        if (src.bottomUp != dst.bottomUp)
+            std::swap(sy0, sy1);
+        const int dy0 = dst.RowStart(dstY, r.Height());
+        gl_.BlitFramebuffer(r.x0, sy0, r.x1, sy1, dstX, dy0, dstX + r.Width(), dy0 + r.Height(), GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
 
     void GlDevice::CopyTexture(Texture dst, int dstX, int dstY, Texture src, const IRect& r)
@@ -1243,11 +1359,10 @@ namespace esia::rhi::opengl
         EnsureFixedState();
         if (EnsureFbo(*d) == kUnknown || EnsureFbo(*s) == kUnknown)
             return;
-        d->bottomUp = s->bottomUp;   // the copy keeps the source's row order
         // the backdrop copy of an sRGB target (RawFormat): a draw that reads the stored bits, from a texture
         const bool raw = IsSrgb(s->desc.format) && !IsSrgb(d->desc.format);
-        // GLES resolves only into the same rectangle, and between identical formats
-        const bool sameRect = r.x0 == dstX && (s->bottomUp ? s->desc.height - r.y1 : r.y0) == (d->bottomUp ? d->desc.height - (dstY + r.Height()) : dstY);
+        // GLES resolves only between identical formats and rectangles, including their row direction.
+        const bool sameRect = r.x0 == dstX && s->bottomUp == d->bottomUp && s->RowStart(r.y0, r.Height()) == d->RowStart(dstY, r.Height());
         const bool resolveFirst = s->desc.samples > 1 && (!sameRect || Info(s->desc.format).internal != Info(d->desc.format).internal);
         const Tex* from = s;
         if ((raw && !s->tex) || resolveFirst)
@@ -1279,7 +1394,7 @@ namespace esia::rhi::opengl
                              "    gl_Position = vec4((gl_VertexID & 1) != 0 ? 3.0 : -1.0, (gl_VertexID & 2) != 0 ? 3.0 : -1.0, 0.0, 1.0);\n"
                              "}\n";
             const char* fs = "uniform highp sampler2D uSource;\n"
-                             "uniform vec4 uMap;      // xy: source minus destination pixel, zw: 1 / source size\n"
+                             "uniform vec4 uMap;      // xy: pixel offset, zw: signed inverse source size\n"
                              "uniform float uEncode;  // 1: the sampler decoded sRGB, encode it again\n"
                              "out vec4 oColor;\n"
                              "void main()\n"
@@ -1326,16 +1441,18 @@ namespace esia::rhi::opengl
         }
         if (!copyProgram_)
             return false;
-        const int sy0 = src.bottomUp ? src.desc.height - r.y1 : r.y0;
-        const int dy0 = dst.bottomUp ? dst.desc.height - (dstY + r.Height()) : dstY;
+        const int sy0 = src.RowStart(r.y0, r.Height()), dy0 = dst.RowStart(dstY, r.Height());
+        // For opposite row orders map a destination pixel center y to sy0 + height - (y - dy0).
+        const bool flip = src.bottomUp != dst.bottomUp;
+        const int offsetY = flip ? -(sy0 + r.Height() + dy0) : sy0 - dy0;
         BindFramebuffer(GL_DRAW_FRAMEBUFFER, dst.fbo);
         SetSrgbWrite(false);
         SetBlend(BlendMode::Opaque);
-        gl_.Viewport(0, 0, dst.desc.width, dst.desc.height);
+        FullViewport(dst.desc.width, dst.desc.height);
         SetScissorTest(true);
-        gl_.Scissor(dstX, dy0, r.Width(), r.Height());
+        ScissorBox(dstX, dy0, r.Width(), r.Height());
         UseProgram(copyProgram_);
-        gl_.Uniform4f(copyMap_, (float)(r.x0 - dstX), (float)(sy0 - dy0), 1.0f / (float)src.desc.width, 1.0f / (float)src.desc.height);
+        gl_.Uniform4f(copyMap_, (float)(r.x0 - dstX), (float)offsetY, 1.0f / (float)src.desc.width, (flip ? -1.0f : 1.0f) / (float)src.desc.height);
         gl_.Uniform1f(copyEncode_, srgbDecodeControl_ ? 0.0f : 1.0f);
         BindUnit(kScratchUnit, src.tex);
         BindSampler(kScratchUnit, samplers_[1]);
@@ -1379,7 +1496,7 @@ namespace esia::rhi::opengl
         SetSrgbWrite(false);
         BindFramebuffer(GL_READ_FRAMEBUFFER, from->fbo);
         const int w = r.Width(), h = r.Height();
-        const int glY = from->bottomUp ? from->desc.height - r.y1 : r.y0;
+        const int glY = from->RowStart(r.y0, h);
         const std::size_t n = (std::size_t)w * (std::size_t)h;
         out.resize(n * 4);
         // what GLES allows for each format class: RGBA / UNSIGNED_BYTE for 8-bit normalized, the packed type for

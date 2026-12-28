@@ -5,8 +5,11 @@
 #include "esia_test.hpp"
 #include "svg_internal.hpp"
 #include "svg_xml.hpp"
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 using namespace esia;
@@ -31,6 +34,32 @@ namespace
     {
         return std::abs(p[0] - r) <= 1 && std::abs(p[1] - g) <= 1 && std::abs(p[2] - b) <= 1 && std::abs(p[3] - a) <= 1;
     }
+}
+
+ESIA_TEST(SvgDocument, LoadsUtf8Paths)
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = "esia-svg-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const bool created = fs::create_directory(dir);
+    ESIA_CHECK(created);
+    if (!created)
+        return;
+    for (const auto& name : {fs::path("icon.svg"), fs::path(u8"图标-🌐.svg")})
+    {
+        const fs::path file = dir / name;
+        std::ofstream out(file, std::ios::binary);
+        out << "<svg width='13' height='17'><rect width='13' height='17'/></svg>";
+        out.close();
+        ESIA_CHECK(out.good());
+        const std::u8string bytes = file.u8string();
+        const std::string utf8(bytes.begin(), bytes.end());
+        std::string error;
+        const Document doc = Document::Load(utf8, &error);
+        ESIA_CHECK(error.empty() && !doc.Empty() && doc.Size() == Vec2(13, 17));
+        ESIA_CHECK(fs::remove(file));
+        ESIA_CHECK(Document::Load(utf8, &error).Empty() && !error.empty());
+    }
+    ESIA_CHECK(fs::remove(dir));
 }
 
 ESIA_TEST(SvgXml, WellFormedAndErrors)

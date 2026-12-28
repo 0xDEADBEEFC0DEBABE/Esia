@@ -13,7 +13,7 @@ using Color = Esia.Color;
 using Font = Esia.Font;
 using Rect = Esia.Rect;
 
-internal sealed class EsiaForm : Form
+internal sealed partial class EsiaForm : Form
 {
     private readonly bool _noActivate;
     private readonly string? _screenshot;
@@ -49,6 +49,22 @@ internal sealed class EsiaForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        // A HandleCreated subscriber can close the form or recreate its handle before returning.
+        if (!IsHandleCreated || Disposing || IsDisposed || _surface != null)
+            return;
+        try
+        {
+            CreateResources();
+        }
+        catch
+        {
+            ReleaseResources();
+            throw;
+        }
+    }
+
+    private void CreateResources()
+    {
         _surface = new Win32Surface(Handle);
         _renderer = new Renderer(_surface.Device);
         _textures = new TextureRegistry();
@@ -88,16 +104,35 @@ internal sealed class EsiaForm : Form
         _mouse = new Vec2(-1000, -1000);
     }
 
-    protected override void OnFormClosed(FormClosedEventArgs e)
+    protected override void OnHandleDestroyed(EventArgs e)
     {
-        // reverse order of creation; the renderer before the surface that owns its device
-        _painter?.Dispose();
-        _list?.Dispose();
-        _text?.Dispose();
-        _textures?.Dispose();
-        _renderer?.Dispose();
-        _surface?.Dispose();
-        base.OnFormClosed(e);
+        // A single form can own several successive HWNDs. Each has its own swap chain and device.
+        try
+        {
+            ReleaseResources();
+        }
+        finally
+        {
+            base.OnHandleDestroyed(e);
+        }
+    }
+
+    private void ReleaseResources()
+    {
+        // Detach first so a reentrant call cannot draw with or dispose the old resources again.
+        var (painter, list, text, textures, renderer, surface) = (_painter, _list, _text, _textures, _renderer, _surface);
+        _painter = null;
+        _list = null;
+        _text = null;
+        _textures = null;
+        _renderer = null;
+        _surface = null;
+        painter?.Dispose();
+        list?.Dispose();
+        text?.Dispose();
+        textures?.Dispose();
+        renderer?.Dispose();
+        surface?.Dispose();   // owns the renderer's device
     }
 
     public void RenderFrame()

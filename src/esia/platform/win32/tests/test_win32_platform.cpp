@@ -94,6 +94,15 @@ namespace
         }
 
         float Scale() const { return platform.Frame().scale; }
+
+        ButtonResult ButtonFrame()
+        {
+            Frame();
+            const Rect bb(0, 0, 120, 120);
+            const Id id = ctx.GetId("button");
+            ctx.ItemAdd(id, bb);
+            return ctx.ButtonBehavior(id, bb);
+        }
     };
 }
 
@@ -140,12 +149,53 @@ ESIA_TEST(Win32Platform, LosingTheCaptureReleasesTheButtons)
     ESIA_CHECK(f.Frame().MouseDown(MouseButton::X1));
     f.Send(WM_CAPTURECHANGED, 0, 0);   // another window took it
     ESIA_CHECK(!f.Frame().MouseDown(MouseButton::X1));
+    ESIA_CHECK(f.ctx.Input().MouseCanceled(MouseButton::X1));
     // a capture the host holds is not the platform's: its changes do not end the UI's press
     f.Send(WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON1), MAKELPARAM(5, 5));
     ::SetCapture(f.hwnd);
     f.Send(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
     ::ReleaseCapture();   // sends WM_CAPTURECHANGED
     ESIA_CHECK(f.Frame().MouseDown(MouseButton::Left));
+}
+
+ESIA_TEST(Win32Platform, CaptureLostOverButtonDoesNotClick)
+{
+    Fixture f;
+    const LPARAM pos = MAKELPARAM(35, 35);
+    f.Send(WM_SETFOCUS);
+    f.Send(WM_KEYDOWN, 'A', KeyLParam(0x1E, false));
+    f.Send(WM_MOUSEMOVE, 0, pos);
+    f.ButtonFrame();
+    f.Send(WM_LBUTTONDOWN, MK_LBUTTON, pos);
+    ESIA_CHECK(f.ButtonFrame().held && ::GetCapture() == f.hwnd);
+    ESIA_CHECK(::ReleaseCapture());   // real WM_CAPTURECHANGED, without any WM_LBUTTONUP
+    const ButtonResult lost = f.ButtonFrame();
+    const auto& in = f.ctx.Input();
+    ESIA_CHECK(!lost.pressed && !lost.held && f.ctx.ActiveId() == 0);
+    ESIA_CHECK(in.MouseReleased(MouseButton::Left) && in.MouseCanceled(MouseButton::Left));
+    ESIA_CHECK(in.Focused() && in.KeyDown(Key::A));
+    f.Send(WM_LBUTTONUP, 0, pos);   // the original release can still arrive
+    f.Send(WM_LBUTTONDOWN, MK_LBUTTON, pos);
+    ESIA_CHECK(f.ButtonFrame().held && in.MouseClickCount(MouseButton::Left) == 1);
+    f.Send(WM_LBUTTONUP, 0, pos);
+    ESIA_CHECK(f.ButtonFrame().pressed && !in.MouseCanceled(MouseButton::Left));
+}
+
+ESIA_TEST(Win32Platform, CaptureLostWithSeveralButtons)
+{
+    Fixture f;
+    const LPARAM pos = MAKELPARAM(35, 35);
+    f.Send(WM_RBUTTONDOWN, MK_RBUTTON, pos);
+    f.Send(WM_MBUTTONDOWN, MK_MBUTTON | MK_RBUTTON, pos);
+    f.Send(WM_XBUTTONDOWN, MAKEWPARAM(MK_XBUTTON2 | MK_MBUTTON | MK_RBUTTON, XBUTTON2), pos);
+    ESIA_CHECK(::ReleaseCapture());   // even before the UI thread processes the press
+    const auto& in = f.Frame();
+    for (auto b : {MouseButton::Right, MouseButton::Middle, MouseButton::X2})
+    {
+        ESIA_CHECK(!in.MouseDown(b) && !in.MouseClicked(b));
+        ESIA_CHECK(in.MouseReleased(b) && in.MouseCanceled(b));
+    }
+    ESIA_CHECK(!in.MouseReleased(MouseButton::Left) && !in.MouseReleased(MouseButton::X1));
 }
 
 ESIA_TEST(Win32Platform, WheelNotches)
@@ -248,6 +298,29 @@ ESIA_TEST(Win32Platform, FocusLossWhilePressing)
     f.Send(WM_KEYUP, 'A', KeyLParam(0x1E, true));
     const InputState& in3 = f.Frame();
     ESIA_CHECK(in3.Focused() && !in3.KeyReleased(Key::A));
+}
+
+ESIA_TEST(Win32Platform, SamePositionClickAfterRegainingFocus)
+{
+    for (bool moveFirst : {false, true})
+    {
+        Fixture f;
+        const LPARAM pos = MAKELPARAM(35, 35);
+        f.Send(WM_SETFOCUS);
+        f.Send(WM_MOUSEMOVE, 0, pos);
+        f.ButtonFrame();
+        const Vec2 original = f.ctx.Input().MousePos();
+        f.Send(WM_KILLFOCUS);
+        f.ButtonFrame();   // keep the button in the next frame's hit test
+        ESIA_CHECK(!f.ctx.Input().MouseValid());
+        f.Send(WM_SETFOCUS);
+        if (moveFirst)
+            f.Send(WM_MOUSEMOVE, 0, pos);
+        f.Send(WM_LBUTTONDOWN, MK_LBUTTON, pos);
+        ESIA_CHECK(f.ButtonFrame().held && f.ctx.Input().MousePos() == original);
+        f.Send(WM_LBUTTONUP, 0, pos);
+        ESIA_CHECK(f.ButtonFrame().pressed);
+    }
 }
 
 ESIA_TEST(Win32Platform, SizeAndDpi)
@@ -361,6 +434,116 @@ ESIA_TEST(Win32Platform, NoContextNoInput)
     f.Send(WM_MOUSEMOVE, 0, MAKELPARAM(40, 40));
     f.platform.SetContext(&f.ctx);
     ESIA_CHECK(!f.Frame().MouseValid());
+}
+
+ESIA_TEST(Win32Platform, LateContextGetsFocusAndFirstClick)
+{
+    Fixture f;
+    const LPARAM pos = MAKELPARAM(35, 35);
+    f.platform.SetContext(nullptr);
+    f.Send(WM_KILLFOCUS);
+    f.Send(WM_MOUSEMOVE, 0, pos);
+    f.platform.SetContext(&f.ctx);
+    f.ButtonFrame();
+    ESIA_CHECK(!f.ctx.Input().Focused() && !f.ctx.Input().MouseValid());
+    f.Send(WM_SETFOCUS);
+    f.Send(WM_LBUTTONDOWN, MK_LBUTTON, pos);
+    ESIA_CHECK(f.ButtonFrame().held && f.ctx.Input().MouseValid());
+    f.Send(WM_LBUTTONUP, 0, pos);
+    ESIA_CHECK(f.ButtonFrame().pressed);
+
+    Context next;
+    f.platform.SetContext(&next);
+    f.Send(WM_MOUSEMOVE, 0, pos);
+    next.NewFrame(f.platform.Frame().Params(1.0));
+    ESIA_CHECK(next.Input().Focused() && next.Input().MouseValid());
+    next.EndFrame();
+    f.platform.SetContext(nullptr);
+}
+
+ESIA_TEST(Win32Platform, ContextHandoffCancelsOnlyTheOldReceiver)
+{
+    for (bool disconnect : {false, true})
+    {
+        Context next;
+        Fixture f;
+        const LPARAM pos = MAKELPARAM(35, 35);
+        f.Send(WM_SETFOCUS);
+        f.Send(WM_MOUSEMOVE, 0, pos);
+        f.ButtonFrame();
+        f.Send(WM_KEYDOWN, 'A', KeyLParam(0x1E, false));
+        f.Send(WM_LBUTTONDOWN, MK_LBUTTON, pos);
+        ESIA_CHECK(f.ButtonFrame().held && f.ctx.Input().KeyDown(Key::A));
+        f.platform.SetContext(&f.ctx);   // same receiver: the press continues
+        ESIA_CHECK(f.ButtonFrame().held && f.ctx.Input().KeyDown(Key::A));
+
+        f.platform.SetContext(disconnect ? nullptr : &next);
+        ESIA_CHECK(f.platform.Frame().focused && ::GetCapture() == f.hwnd);
+        f.Send(WM_KEYUP, 'A', KeyLParam(0x1E, true));
+        f.Send(WM_LBUTTONUP, 0, pos);
+        ESIA_CHECK(::GetCapture() != f.hwnd);
+        if (!disconnect)
+        {
+            next.NewFrame(f.platform.Frame().Params(1.0));
+            ESIA_CHECK(next.Input().Focused() && !next.Input().KeyReleased(Key::A));
+            ESIA_CHECK(!next.Input().MouseReleased(MouseButton::Left));
+            next.EndFrame();
+        }
+
+        // A receives its cancellation and is reattached before it runs another frame.
+        f.platform.SetContext(&f.ctx);
+        const auto r = f.ButtonFrame();
+        const auto& in = f.ctx.Input();
+        ESIA_CHECK(in.Focused() && !in.KeyDown(Key::A) && in.KeyReleased(Key::A));
+        ESIA_CHECK(!in.MouseDown(MouseButton::Left) && in.MouseCanceled(MouseButton::Left));
+        ESIA_CHECK(!r.pressed && !r.held && f.ctx.ActiveId() == 0);
+        f.Send(WM_LBUTTONDOWN, MK_LBUTTON, pos);
+        ESIA_CHECK(f.ButtonFrame().held);
+        f.Send(WM_LBUTTONUP, 0, pos);
+        ESIA_CHECK(f.ButtonFrame().pressed);
+    }
+}
+
+ESIA_TEST(Win32Platform, ContextHandoffBeforeProcessingThePress)
+{
+    Context next;
+    Fixture f;
+    f.Send(WM_SETFOCUS);
+    f.Send(WM_MOUSEMOVE, 0, MAKELPARAM(20, 20));
+    f.ButtonFrame();
+    f.Send(WM_KEYDOWN, 'A', KeyLParam(0x1E, false));
+    f.Send(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 20));
+    f.ctx.QueueInput(InputEvent::Composition("ni", 2, 0, 2));
+    f.Send(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(21, 20));
+    f.Send(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(22, 20));
+    f.platform.SetContext(&next);
+    const auto r = f.ButtonFrame();
+    const auto& in = f.ctx.Input();
+    ESIA_CHECK(!in.Focused() && !in.KeyPressed(Key::A) && !in.KeyDown(Key::A));
+    ESIA_CHECK(in.MouseCanceled(MouseButton::Left) && !in.MouseClicked(MouseButton::Left));
+    ESIA_CHECK(!r.held && !r.pressed && in.Composition().empty() && !f.ctx.InputPending());
+    ESIA_CHECK(in.CompositionCursor() == 0 && in.CompositionTargetEnd() == 0);
+    f.Send(WM_LBUTTONUP, 0, MAKELPARAM(20, 20));
+}
+
+ESIA_TEST(Win32Platform, WheelPositionAfterFocusReturns)
+{
+    Fixture f;
+    POINT pt{35, 45};
+    ESIA_CHECK(::ClientToScreen(f.hwnd, &pt));
+    for (UINT msg : {WM_MOUSEWHEEL, WM_MOUSEHWHEEL})
+    {
+        f.Send(WM_MOUSEMOVE, 0, MAKELPARAM(35, 45));
+        f.Send(WM_KILLFOCUS);
+        ESIA_CHECK(!f.Frame().MouseValid());
+        f.Send(WM_SETFOCUS);
+        f.Send(msg, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(pt.x, pt.y));
+        const InputState& input = f.Frame();
+        ESIA_CHECK(input.MouseValid() && input.Focused());
+        ESIA_CHECK_NEAR(input.MousePos().x, 35 / f.Scale(), 1e-4f);
+        ESIA_CHECK_NEAR(input.MousePos().y, 45 / f.Scale(), 1e-4f);
+        ESIA_CHECK(input.Wheel() == (msg == WM_MOUSEWHEEL ? Vec2(0, 1) : Vec2(-1, 0)));
+    }
 }
 
 ESIA_TEST(Win32Platform, AppWindowLifecycle)

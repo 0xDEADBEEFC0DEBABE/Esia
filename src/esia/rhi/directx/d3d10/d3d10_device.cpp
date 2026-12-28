@@ -6,6 +6,7 @@
 // has no structured buffers: esia_fx.hlsl with ESIA_FX_STORAGE_TEXTURE).
 #include "esia/rhi/d3d10.hpp"
 #include "d3d_shader.hpp"
+#include "d3d_host_inputs.hpp"
 #include "esia/rhi/backend_registry.hpp"
 #include <d3d10_1.h>
 #include <d3d10sdklayers.h>
@@ -122,6 +123,8 @@ namespace esia::rhi::d3d10
 
         struct Tex
         {
+            bool hostShaderInput = false;   // the host can bind an SRV even if Esia cannot use a raw view
+            std::uint64_t checkedFrame = 0;
             ComPtr<ID3D10Texture2D> tex;
             ComPtr<ID3D10ShaderResourceView> srv;
             ComPtr<ID3D10RenderTargetView> rtv;
@@ -387,6 +390,7 @@ namespace esia::rhi::d3d10
                            ((td.BindFlags & D3D10_BIND_SHADER_RESOURCE) && td.SampleDesc.Count == 1 && rawView ? TextureUsage_Sampled : 0u);
             t.rtv = rtv;
             t.hostView = rtv;
+            t.hostShaderInput = (td.BindFlags & D3D10_BIND_SHADER_RESOURCE) != 0;
             // resolves and staging copies need a typed format: the view's for typeless storage
             const bool typeless = d3d::DxgiRaw(td.Format) != td.Format && !d3d::DxgiIsSrgb(td.Format);
             t.resolveFormat = typeless ? rv.Format : td.Format;
@@ -593,7 +597,10 @@ namespace esia::rhi::d3d10
                 dev_->Flush();
             }
             if (restore_)
+            {
                 host_.Restore(dev_.Get());
+                hostInputs_.Restore(dev_.Get());
+            }
             else
                 dev_->ClearState();
             DrainMessages();
@@ -610,6 +617,11 @@ namespace esia::rhi::d3d10
             ID3D10ShaderResourceView* none[kTextureSlots] = {};
             dev_->PSSetShaderResources(0, kTextureSlots, none);
             dev_->VSSetShaderResources(0, kTextureSlots, none);
+            if (restore_ && t->hostShaderInput && t->checkedFrame != frame_)
+            {
+                hostInputs_.Unbind(dev_.Get(), t->tex.Get());
+                t->checkedFrame = frame_;
+            }
             ApplyPassState();
             if (desc.load == LoadOp::Clear)
             {
@@ -706,10 +718,7 @@ namespace esia::rhi::d3d10
                 return;
             if (s->desc.samples > 1)
             {
-                // ResolveSubresource has no region: resolve the whole target straight into a destination of the same
-                // size at the same place (the backdrop copy - texels outside the region get the same, newer source
-                // texels, which nothing reads), else through a temporary
-                if (d->desc.width == s->desc.width && d->desc.height == s->desc.height && dstX == r.x0 && dstY == r.y0)
+                if (d3d::CanResolveDirectly(d->desc, dstX, dstY, s->desc, r))
                 {
                     dev_->ResolveSubresource(d->tex.Get(), 0, s->tex.Get(), 0, s->resolveFormat);
                     return;
@@ -936,6 +945,7 @@ namespace esia::rhi::d3d10
         std::uint32_t mappedBuffer_ = 0;   // MapBuffer's, until UnmapBuffer
 
         HostState host_;
+        d3d::HostInputs<ID3D10Device, ID3D10Resource, ID3D10ShaderResourceView, D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> hostInputs_;
         bool hostTouched_ = false;
         Tex* pass_ = nullptr;
         std::uint64_t frame_ = 0;

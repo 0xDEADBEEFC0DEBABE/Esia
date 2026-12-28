@@ -3,11 +3,11 @@
 
     ctest --preset linux-clang --output-junit ctest-junit.xml --test-output-size-passed 65536
     python3 .github/scripts/ctest_report.py build/linux-clang/ctest-junit.xml \
-        --require 'esia_conformance_(opengl|gles|vulkan)' --title linux-clang
+        --suite linux --title linux-clang
 
 * prints every test with its status, and every conformance scene line (PASS / FAIL / SKIP with its deltas) from
   the tests' output, and appends the same as Markdown to $GITHUB_STEP_SUMMARY when it is set;
-* fails (exit 1) when a test matching a --require pattern is missing or was skipped: a conformance test that
+* fails (exit 1) when any exact test name from --suite or --require is missing or skipped: a conformance test that
   exits 77 (no device for the backend) shows as skipped in CTest, and a job must not pass by skipping the backends
   it exists to run;
 * fails when a test failed, unless every scene it failed is a --known-failure 'TEST_REGEX:SCENE:REASON' (SCENE '*'
@@ -27,6 +27,39 @@ import xml.etree.ElementTree as ET
 SCENE = re.compile(r'^(PASS|FAIL|SKIP|NO GOLDEN)\s+(\S+)\s+(\S+)\s*(.*)$')
 ERROR_LINE = re.compile(r'error|fail|fatal|cannot|could not|not found|unresolved|exception|assert', re.I)
 
+# These lists are independent of CMake discovery. A backend accidentally left out of the build must fail its job.
+# The Windows runner excludes the D3D9 rendering tests and Vulkan. Metal has no device on Linux, nor EGL on macOS.
+BACKENDS = {
+    'linux': ('opengl', 'gles', 'vulkan'),
+    'macos': ('metal',),
+    'windows': ('d3d10', 'd3d11', 'd3d12', 'opengl', 'gles'),
+}
+
+
+def required_tests(suite):
+    names = {'esia_thread_tests', 'esia_c_api_tests', 'esia_text_ft_tests'}
+    if suite in ('tsan', 'asan'):
+        names.update('esia_c_api_render_' + backend for backend in BACKENDS['linux'])
+        if suite == 'asan':
+            names.add('esia_render_tests')
+        return names
+    names.update(('esia_core_tests', 'esia_text_tests', 'esia_render_tests', 'esia_svg_tests', 'esia_testkit_tests',
+                  'esia_shader_tests', 'esia_conformance_null', 'esia_c_api_hashes', 'esia_package',
+                  'esia_bench_smoke', 'esia_bench_smoke_in_flight', 'esia_bench_replay_smoke', 'esia_field_bench_smoke'))
+    for backend in BACKENDS[suite]:
+        names.update(('esia_conformance_' + backend, 'esia_conformance_' + backend + '_frames',
+                      'esia_c_api_render_' + backend, 'esia_hdr_' + backend))
+    if suite == 'windows':
+        names.update(('esia_platform_win32_tests', 'esia_csharp_check', 'esia_csharp_handle_check', 'esia_rhi_opengl_tests'))
+        names.update('esia_rhi_d3d' + suffix + '_tests' for suffix in ('9', '10', '11', '12', '_device', '_shader'))
+    elif suite == 'linux':
+        names.update(('esia_conformance_vulkan_renderpass', 'esia_conformance_vulkan_renderpass_frames',
+                      'esia_rhi_opengl_tests', 'esia_rhi_vulkan_tests', 'esia_glsl_link_tests', 'esia_rhi_metal_tests',
+                      'esia_rhi_metal_objc_mock_check', 'esia_rhi_metal_msl_mock_check'))
+    elif suite == 'macos':
+        names.update(('esia_rhi_metal_tests', 'esia_rhi_metal_msl_compile'))
+    return names
+
 
 def excerpt(out, limit=4000):
     """The lines of a failed test's output around its errors (each with the four after it), else its last 20."""
@@ -45,7 +78,8 @@ def command_data(s):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('junit')
-    ap.add_argument('--require', action='append', default=[], help='regex (full match) of tests that must run')
+    ap.add_argument('--suite', choices=(*BACKENDS, 'tsan', 'asan'), help='CI job whose tests must run')
+    ap.add_argument('--require', action='append', default=[], help='additional exact CTest name that must run (repeatable)')
     ap.add_argument('--known-failure', action='append', default=[], help="'TEST_REGEX:SCENE:REASON'")
     ap.add_argument('--not-run', action='append', default=[],
                     help="'TEST_REGEX:REASON': tests the job excludes from ctest (-E), listed with the reason")
@@ -58,9 +92,9 @@ def main():
     tests = []
     for tc in root.iter('testcase'):
         name = tc.get('name')
-        if tc.find('failure') is not None:
+        if tc.find('failure') is not None or tc.find('error') is not None or tc.get('status') in ('failed', 'error'):
             status = 'failed'
-        elif tc.find('skipped') is not None or tc.get('status') in ('notrun', 'disabled'):
+        elif tc.find('skipped') is not None or tc.get('status') in ('notrun', 'disabled', 'skipped'):
             status = 'skipped'
         else:
             status = 'passed'
@@ -71,6 +105,10 @@ def main():
         if status == 'skipped':
             reasons = sorted({s[3] for s in scenes if s[0] == 'SKIP' and s[3]})
             reason = '; '.join(reasons) if reasons else (tc.find('skipped').get('message', '') if tc.find('skipped') is not None else '')
+        elif status == 'passed' and name.startswith('esia_c_api_render_') and re.search(r'^\s*0 backends compared\s*$', out, re.M):
+            status, reason = 'skipped', 'C API did not compare any backend'
+        elif status == 'passed' and name == 'esia_csharp_check' and 'queue no device' in out:
+            status, reason = 'skipped', 'C and C# did not compare draw queue pixels'
         tests.append((name, status, float(tc.get('time') or 0), reason, scenes, out))
 
     lines = ['### %s: CTest' % args.title, '',
@@ -139,14 +177,15 @@ def main():
         lines.append('')
         lines.append('Known failure `%s` did not fail in this run: remove its entry if it stays so.' % entry)
 
-    for pattern in args.require:
-        rx = re.compile(pattern)
-        matched = [t for t in tests if rx.fullmatch(t[0])]
-        if not matched:
-            errors.append('no test matches the required pattern %r' % pattern)
-        for name, status, _, reason, _, _ in matched:
-            if status == 'skipped':
-                errors.append('%s was skipped (%s): this job exists to run it' % (name, reason or 'no reason'))
+    required = set(args.require)
+    if args.suite:
+        required.update(required_tests(args.suite))
+    present = {t[0] for t in tests}
+    for name in sorted(required - present):
+        errors.append('%s is missing from the CTest report' % name)
+    for name, status, _, reason, _, _ in tests:
+        if status == 'skipped' and name in required:
+            errors.append('%s was skipped (%s): this job exists to run it' % (name, reason or 'no reason'))
     if errors:
         lines += ['', '**Failures:**', ''] + ['* %s' % e for e in errors]
     for name, text in outputs:

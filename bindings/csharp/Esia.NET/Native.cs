@@ -170,6 +170,7 @@ namespace Esia
         [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern uint esia_d3d11_wrap_render_target(IntPtr device, IntPtr rtv);
         [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
         internal static extern uint esia_d3d12_wrap_render_target(IntPtr device, IntPtr resource, ulong rtvDescriptor, uint dxgiFormat, uint state);
+        [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)] internal static extern int esia_d3d12_release_deferred_after_idle(IntPtr device);
         [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]
         internal static extern uint esia_opengl_wrap_framebuffer(IntPtr device, uint fbo, int width, int height, int format, uint colorTexture, int samples);
         [DllImport(Lib, CallingConvention = Cc, ExactSpelling = true)]

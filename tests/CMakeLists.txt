@@ -82,6 +82,14 @@ esia_target_defaults(esia_conformance_scenes)
 add_executable(esia_conformance conformance/conformance.cpp)
 target_link_libraries(esia_conformance PRIVATE esia_conformance_scenes esia::backends)
 esia_target_defaults(esia_conformance)
+if(WIN32 AND ESIA_TEST_WARP_DLL)
+    # Optional app-local Microsoft WARP for the Windows runner's D3D12 conformance tests only.
+    file(REAL_PATH "${ESIA_TEST_WARP_DLL}" _warp_dll)
+    if(NOT EXISTS "${_warp_dll}")
+        message(FATAL_ERROR "ESIA_TEST_WARP_DLL not found: ${_warp_dll}")
+    endif()
+    target_compile_definitions(esia_conformance PRIVATE ESIA_TEST_WARP_DLL=L"${_warp_dll}")
+endif()
 set(ESIA_GOLDEN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/conformance/golden)
 get_property(_esia_backends GLOBAL PROPERTY ESIA_BACKENDS)
 foreach(_b ${_esia_backends})
@@ -119,6 +127,7 @@ if(TARGET esia_text_ft)
     target_compile_definitions(esia_bench PRIVATE ESIA_BENCH_FONT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fonts")
     esia_target_defaults(esia_bench)
     add_test(NAME esia_bench_smoke COMMAND esia_bench --backend null --frames 3 --warmup 1 --size 640x400)
+    add_test(NAME esia_bench_replay_smoke COMMAND esia_bench --backend null --scene text-replay --frames 3 --warmup 1)
     # text with new glyphs drawn from distance fields (tests/bench/field_bench.cpp): the draw that makes their fields
     add_executable(esia_field_bench bench/field_bench.cpp)
     target_link_libraries(esia_field_bench PRIVATE esia::render esia_text_ft esia::freetype esia::backends)
@@ -178,6 +187,13 @@ if(TARGET esia_c AND TARGET esia_text_ft)
                          -DFONTS=${CMAKE_CURRENT_SOURCE_DIR}/fonts -DWORK=${CMAKE_CURRENT_BINARY_DIR}/csharp
                          -P ${CMAKE_CURRENT_SOURCE_DIR}/csharp/run_csharp_check.cmake)
         set_tests_properties(esia_csharp_check PROPERTIES TIMEOUT 600)
+        if(WIN32 AND TARGET esia_rhi_d3d11 AND NOT CMAKE_CROSSCOMPILING)
+            add_test(NAME esia_csharp_handle_check
+                     COMMAND ${CMAKE_COMMAND} -DDOTNET=${ESIA_DOTNET} -DLIB_DIR=$<TARGET_FILE_DIR:esia_c>
+                             -DWORK=${CMAKE_CURRENT_BINARY_DIR}/handle-check
+                             -P ${CMAKE_CURRENT_SOURCE_DIR}/csharp/run_handle_check.cmake)
+            set_tests_properties(esia_csharp_handle_check PROPERTIES TIMEOUT 600)
+        endif()
     endif()
 endif()
 

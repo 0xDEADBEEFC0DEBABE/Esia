@@ -324,18 +324,41 @@ ESIA_TEST(GlDevice, CopiesKeepTheBits)
                         p[3] = (std::uint8_t)(x ^ 0x5A);
                     }
                 const rhi::Texture src = dev.CreateTexture(TexDesc(256, 4, format, rhi::TextureUsage_RenderTarget | rhi::TextureUsage_CopySrc), px.data(), 0);
-                const rhi::Texture dst = dev.CreateTexture(TexDesc(260, 8, rhi::RawFormat(format), rhi::TextureUsage_Sampled | rhi::TextureUsage_CopyDst), nullptr, 0);
-                ESIA_CHECK(src && dst);
+                // An asymmetric background catches a change in row order anywhere outside the destination rectangle.
+                std::vector<std::uint8_t> expected(260 * 8 * 4);
+                for (std::size_t i = 0; i < expected.size(); ++i)
+                    expected[i] = (std::uint8_t)(i * 7 + i / (260 * 4));
+                const rhi::Texture dst = dev.CreateTexture(TexDesc(260, 8, rhi::RawFormat(format),
+                                                                  rhi::TextureUsage_Sampled | rhi::TextureUsage_CopyDst | rhi::TextureUsage_CopySrc),
+                                                           expected.data(), 0);
+                // The reverse direction, from uploaded rows into a render target.
+                const rhi::Texture back = dev.CreateTexture(TexDesc(260, 8, rhi::RawFormat(format), rhi::TextureUsage_RenderTarget | rhi::TextureUsage_CopyDst),
+                                                            expected.data(), 0);
+                ESIA_CHECK(src && dst && back);
                 ESIA_CHECK(Read(dev, src, {0, 0, 256, 4}) == px);   // stored values, top row first
                 ESIA_CHECK(dev.BeginFrame({}));
                 dev.CopyTexture(dst, 3, 2, src, {0, 1, 256, 4});
+                dev.CopyTexture(dst, 12, 6, src, {10, 0, 16, 2});
+                dev.CopyTexture(back, 3, 2, dst, {3, 2, 259, 8});
                 dev.EndFrame();
-                const std::vector<std::uint8_t> copied = Read(dev, dst, {3, 2, 259, 5});
-                ESIA_CHECK(copied == std::vector<std::uint8_t>(px.begin() + 256 * 4, px.end()));
+                for (int row = 0; row < 3; ++row)
+                    std::memcpy(&expected[((2 + row) * 260 + 3) * 4], &px[(1 + row) * 256 * 4], 256 * 4);
+                for (int row = 0; row < 2; ++row)
+                    std::memcpy(&expected[((6 + row) * 260 + 12) * 4], &px[(row * 256 + 10) * 4], 6 * 4);
+                ESIA_CHECK(Read(dev, dst, {0, 0, 260, 8}) == expected);
+                ESIA_CHECK(Read(dev, back, {0, 0, 260, 8}) == expected);
 
-                // multisampled: resolved (a cleared color, so every sample agrees)
+                // Multisampled: leave a stripe of transparent pixels to make a reversed resolve visible.
                 const rhi::Texture ms = dev.CreateTexture(TexDesc(16, 16, format, rhi::TextureUsage_RenderTarget | rhi::TextureUsage_CopySrc, 4), nullptr, 0);
                 ESIA_CHECK((bool)ms);
+                rhi::PipelineDesc pd;
+                pd.program = rhi::ShaderProgram::Clear;
+                pd.layout = rhi::VertexLayout::None;
+                pd.blend = rhi::BlendMode::Opaque;
+                pd.targetFormat = format;
+                pd.samples = 4;
+                const rhi::Pipeline clear = dev.CreatePipeline(pd);
+                ESIA_CHECK((bool)clear);
                 ESIA_CHECK(dev.BeginFrame({}));
                 rhi::PassDesc pass;
                 pass.target = ms;
@@ -345,11 +368,19 @@ ESIA_TEST(GlDevice, CopiesKeepTheBits)
                 pass.clearColor[2] = 0.75f;
                 pass.clearColor[3] = 1.0f;
                 dev.BeginPass(pass);
+                dev.SetPipeline(clear);
+                FrameConstants(dev);
+                dev.SetScissor({4, 10, 12, 12});
+                dev.Draw(3, 0);
                 dev.EndPass();
-                dev.CopyTexture(dst, 0, 0, ms, {4, 4, 12, 12});
+                // Same lower-left coordinates in GL, but opposite row directions. GLES needs an intermediate resolve.
+                dev.CopyTexture(dst, 4, 0, ms, {4, 8, 12, 16});
                 dev.EndFrame();
-                const std::vector<std::uint8_t> stored = Read(dev, ms, {4, 4, 12, 12});
-                ESIA_CHECK(Read(dev, dst, {0, 0, 8, 8}) == stored);
+                const std::vector<std::uint8_t> stored = Read(dev, ms, {4, 8, 12, 16});
+                ESIA_CHECK(stored[2 * 8 * 4 + 3] == 0 && stored[7 * 8 * 4 + 3] == 255);
+                for (int row = 0; row < 8; ++row)
+                    std::memcpy(&expected[(row * 260 + 4) * 4], &stored[row * 8 * 4], 8 * 4);
+                ESIA_CHECK(Read(dev, dst, {0, 0, 260, 8}) == expected);
                 // an sRGB clear color is linear and encoded (0.5 -> 188), as on every API
                 const bool srgb = rhi::IsSrgb(format);
                 ESIA_CHECK(std::abs((int)stored[0] - (srgb ? 137 : 64)) <= 1 && std::abs((int)stored[1] - (srgb ? 188 : 128)) <= 1 &&
@@ -471,6 +502,211 @@ ESIA_TEST(GlDevice, HostStateIsRestored)
         gl.DeleteBuffers(1, &buf);
         gl.DeleteVertexArrays(1, &vao);
     }
+}
+
+ESIA_TEST(GlDevice, IndependentHostViewports)
+{
+    for (bool es : kApis)
+    {
+        rhi::HeadlessDevice h = Headless(es, 32, 32);
+        if (!h.device)
+            continue;
+        GlApi gl = LoadGl();
+        GLint major = 0, minor = 0;
+        gl.GetIntegerv(GL_MAJOR_VERSION, &major);
+        gl.GetIntegerv(GL_MINOR_VERSION, &minor);
+        const int version = 10 * major + minor;
+        const char* suffix = es ? (HasExtension(gl, "GL_OES_viewport_array") ? "OES" : HasExtension(gl, "GL_NV_viewport_array") ? "NV" : nullptr)
+                                : (version >= 41 || HasExtension(gl, "GL_ARB_viewport_array") ? "" : nullptr);
+        if (!suffix)
+            continue;
+        const char* indexed = !es || version >= 32 ? "" : HasExtension(gl, "GL_EXT_draw_buffers_indexed") ? "EXT" :
+                              HasExtension(gl, "GL_OES_draw_buffers_indexed") ? "OES" : nullptr;
+        const bool loaded = gl.LoadDrawBufferState(indexed, nullptr) && gl.LoadViewportState(suffix);
+        ESIA_CHECK(loaded);
+        if (!loaded)
+            continue;
+        gl.ViewportIndexedf(0, 0.5f, 1.25f, 32.0f, 31.75f);
+        gl.ViewportIndexedf(1, 8, 6, 12, 14);
+        gl.ScissorIndexed(0, 2, 4, 18, 21);
+        gl.ScissorIndexed(1, 8, 6, 12, 14);
+        gl.Disablei(GL_SCISSOR_TEST, 0);
+        gl.Enablei(GL_SCISSOR_TEST, 1);
+        GLfloat before[2][4] = {};
+        for (GLuint i = 0; i < 2; ++i)
+            gl.GetFloati_v(GL_VIEWPORT, i, before[i]);
+        auto check = [&] {
+            const GLint expected[2][4] = {{2, 4, 18, 21}, {8, 6, 12, 14}};
+            for (GLuint i = 0; i < 2; ++i)
+            {
+                GLfloat viewport[4] = {};
+                GLint scissor[4] = {};
+                gl.GetFloati_v(GL_VIEWPORT, i, viewport);
+                gl.GetIntegeri_v(GL_SCISSOR_BOX, i, scissor);
+                ESIA_CHECK(std::memcmp(viewport, before[i], sizeof(viewport)) == 0);
+                ESIA_CHECK(std::memcmp(scissor, expected[i], sizeof(scissor)) == 0);
+                ESIA_CHECK(!!gl.IsEnabledi(GL_SCISSOR_TEST, i) == (i != 0));
+            }
+            ESIA_CHECK(gl.GetError() == GL_NO_ERROR && ErrorCount(*h.device) == 0);
+        };
+        auto& dev = *h.device;
+        ESIA_CHECK(dev.BeginFrame({}));
+        dev.EndFrame();
+        check();
+        auto tex = dev.CreateTexture({4, 4});
+        ESIA_CHECK(tex);
+        dev.DestroyTexture(tex);
+        check();
+        ESIA_CHECK(dev.BeginFrame({}));
+        rhi::PassDesc pass;
+        pass.target = h.target;
+        pass.load = rhi::LoadOp::Clear;
+        dev.BeginPass(pass);
+        dev.SetScissor({1, 2, 18, 19});
+        dev.EndPass();
+        dev.EndFrame();
+        check();
+    }
+}
+
+// A host that restarts indexed primitives at vertex zero or covers no samples must still see the UI.
+ESIA_TEST(GlDevice, HostRestartAndSampleCoverage)
+{
+    for (bool coreOnly : {false, true})
+        for (bool es : kApis)
+            for (int samples : {1, 4})
+            {
+                rhi::HeadlessDevice h = Headless(es, 32, 32, rhi::Format::RGBA8_UNORM, samples, coreOnly, false);
+                if (!h.device)
+                    continue;
+                GlApi gl = LoadGl();
+                void (ESIA_GLAPI *sampleCoverage)(GLfloat, GLboolean) = nullptr;
+                gl.LoadOptional(sampleCoverage, "glSampleCoverage");
+                ESIA_CHECK(sampleCoverage);
+                if (!sampleCoverage)
+                    continue;
+                GLint major = 0, minor = 0;
+                gl.GetIntegerv(GL_MAJOR_VERSION, &major);
+                gl.GetIntegerv(GL_MINOR_VERSION, &minor);
+                const int version = major * 10 + minor;
+                const bool mask = !es || (!coreOnly && version >= 31);
+                const bool fixed = es || (!coreOnly && (version >= 43 || HasExtension(gl, "GL_ARB_ES3_compatibility")));
+                if (fixed)
+                    gl.Enable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+                if (mask)
+                    gl.Enable(GL_SAMPLE_MASK);
+                sampleCoverage(0.0f, GL_FALSE);
+                gl.Enable(GL_SAMPLE_COVERAGE);
+                if (!es)
+                    gl.Enable(GL_PRIMITIVE_RESTART);
+
+                auto& dev = *h.device;
+                ESIA_CHECK(dev.BeginFrame({}));
+                ESIA_CHECK(!gl.IsEnabled(GL_SAMPLE_COVERAGE));
+                ESIA_CHECK(!mask || !gl.IsEnabled(GL_SAMPLE_MASK));
+                ESIA_CHECK(!fixed || !gl.IsEnabled(GL_PRIMITIVE_RESTART_FIXED_INDEX));
+                ESIA_CHECK(es || !gl.IsEnabled(GL_PRIMITIVE_RESTART));
+                rhi::PassDesc clear;
+                clear.target = h.target;
+                clear.load = rhi::LoadOp::Clear;
+                dev.BeginPass(clear);
+                dev.EndPass();
+                dev.EndFrame();
+                ESIA_CHECK(!fixed || gl.IsEnabled(GL_PRIMITIVE_RESTART_FIXED_INDEX));
+                if (fixed)
+                    gl.Disable(GL_PRIMITIVE_RESTART_FIXED_INDEX);   // programmable restart takes effect on desktop
+
+                DrawList dl;
+                dl.Reset(Rect(0, 0, 32, 32));
+                dl.AddRectFilled(Rect(8, 8, 24, 24), 0xFF0000FFu);
+                DrawData data;
+                data.displaySize = Vec2(32, 32);
+                data.lists.push_back(&dl);
+                render::Renderer renderer(dev);
+                ESIA_CHECK(renderer.Render(data, nullptr, h.target));
+                const auto px = Read(dev, h.target, {0, 0, 32, 32});
+                int red = 0;
+                for (std::size_t i = 0; i < px.size(); i += 4)
+                    red += px[i] == 255;
+                ESIA_CHECK(red == 16 * 16);
+                ESIA_CHECK(gl.IsEnabled(GL_SAMPLE_COVERAGE));
+                ESIA_CHECK(!mask || gl.IsEnabled(GL_SAMPLE_MASK));
+                ESIA_CHECK(es || gl.IsEnabled(GL_PRIMITIVE_RESTART));
+                ESIA_CHECK(gl.GetError() == GL_NO_ERROR && ErrorCount(dev) == 0);
+            }
+}
+
+// Give the first two draw buffers different state. A global restore would overwrite buffer one.
+ESIA_TEST(GlDevice, IndependentHostDrawBuffers)
+{
+    const auto& scene = *conformance::FindScene("glass");
+    for (bool coreOnly : {false, true})
+        for (bool es : kApis)
+        {
+            rhi::HeadlessDevice h = Headless(es, scene.width, scene.height, rhi::Format::RGBA8_UNORM, 1, coreOnly);
+            if (!h.device)
+                continue;
+            GlApi gl = LoadGl();
+            GLint major = 0, minor = 0;
+            gl.GetIntegerv(GL_MAJOR_VERSION, &major);
+            gl.GetIntegerv(GL_MINOR_VERSION, &minor);
+            const int version = major * 10 + minor;
+            const char* indexed = !es ? "" : coreOnly ? nullptr : version >= 32 ? "" :
+                                  HasExtension(gl, "GL_EXT_draw_buffers_indexed") ? "EXT" :
+                                  HasExtension(gl, "GL_OES_draw_buffers_indexed") ? "OES" : nullptr;
+            if (!indexed)
+                continue;   // ES 3.0 core only has shared state (HostStateIsRestored)
+            const char* blend = es ? indexed : coreOnly ? nullptr : version >= 40 ? "" :
+                                HasExtension(gl, "GL_ARB_draw_buffers_blend") ? "ARB" : nullptr;
+            const bool loaded = gl.LoadDrawBufferState(indexed, blend);
+            ESIA_CHECK(loaded);
+            if (!loaded)
+                continue;
+            constexpr GLenum subtract = 0x800A, reverse = 0x800B;
+            gl.Disablei(GL_BLEND, 0);
+            gl.Enablei(GL_BLEND, 1);
+            gl.ColorMaski(0, GL_FALSE, GL_TRUE, GL_TRUE, GL_FALSE);
+            gl.ColorMaski(1, GL_TRUE, GL_FALSE, GL_FALSE, GL_TRUE);
+            if (blend)
+            {
+                gl.BlendFuncSeparatei(0, GL_ONE, GL_ZERO, GL_ZERO, GL_ONE);
+                gl.BlendFuncSeparatei(1, GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
+                gl.BlendEquationSeparatei(0, reverse, subtract);
+                gl.BlendEquationSeparatei(1, subtract, reverse);
+            }
+            auto check = [&] {
+                for (GLuint i = 0; i < 2; ++i)
+                {
+                    GLint m[4] = {};
+                    gl.GetIntegeri_v(GL_COLOR_WRITEMASK, i, m);
+                    ESIA_CHECK(m[0] == (int)i && m[1] == 1 - (int)i && m[2] == 1 - (int)i && m[3] == (int)i);
+                    ESIA_CHECK(gl.IsEnabledi(GL_BLEND, i) == i);
+                    if (blend)
+                    {
+                        auto state = [&](GLenum key) {
+                            GLint v = 0;
+                            gl.GetIntegeri_v(key, i, &v);
+                            return (GLenum)v;
+                        };
+                        ESIA_CHECK(state(GL_BLEND_SRC_RGB) == 1 - i && state(GL_BLEND_DST_RGB) == i);
+                        ESIA_CHECK(state(GL_BLEND_SRC_ALPHA) == i && state(GL_BLEND_DST_ALPHA) == 1 - i);
+                        ESIA_CHECK(state(GL_BLEND_EQUATION_RGB) == (i ? subtract : reverse));
+                        ESIA_CHECK(state(GL_BLEND_EQUATION_ALPHA) == (i ? reverse : subtract));
+                    }
+                }
+                ESIA_CHECK(gl.GetError() == GL_NO_ERROR && ErrorCount(*h.device) == 0);
+            };
+            check();
+            ESIA_CHECK(h.device->BeginFrame({}));
+            h.device->EndFrame();
+            check();
+            const rhi::Texture t = h.device->CreateTexture(TexDesc(4, 4, rhi::Format::RGBA8_UNORM, rhi::TextureUsage_Sampled));
+            ESIA_CHECK(t);
+            h.device->DestroyTexture(t);
+            check();
+            RenderScene(*h.device, h.target, scene);
+            check();
+        }
 }
 
 // Host framebuffers: with their color texture (sampled directly by frosted glass) and without (copied), wrapping

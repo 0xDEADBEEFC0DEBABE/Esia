@@ -25,7 +25,7 @@ namespace Esia
         /// <summary>The C API version of the loaded library: (major &lt;&lt; 16) | minor.</summary>
         public static uint ApiVersion => Native.esia_api_version();
         /// <summary>The C API version these bindings were written for.</summary>
-        public const uint BindingsApiVersion = (1u << 16) | 1u;
+        public const uint BindingsApiVersion = (1u << 16) | 2u;
         public static string Version => Native.Utf8(Native.esia_version_string()) ?? "";
         public static string LastError => Native.LastError();
 
@@ -772,6 +772,13 @@ namespace Esia
         public uint CreateTarget(int width, int height, Format format = Format.Rgba8Unorm, bool sampleable = true) =>
             Target(Native.esia_device_create_target(Handle, width, height, (int)format, sampleable ? 1 : 0), "esia_device_create_target");
         public void DestroyTarget(uint target) => Native.esia_device_destroy_target(Handle, target);
+
+        /// <summary>After waiting for all GPU work and destroying the targets, release deferred D3D12 references before resizing.</summary>
+        public void ReleaseD3D12DeferredAfterIdle()
+        {
+            if (Native.esia_d3d12_release_deferred_after_idle(Handle) == 0)
+                throw Library.Fail("esia_d3d12_release_deferred_after_idle");
+        }
 
         /// <summary>The target's pixels as RGBA8 rows, top row first (waits for the GPU).</summary>
         public void ReadPixels(uint target, int x, int y, int width, int height, Span<byte> rgba)

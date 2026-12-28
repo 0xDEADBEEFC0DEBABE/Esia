@@ -78,8 +78,14 @@ esia_draw_queue_destroy(queue);
 
 `esia_draw_queue_set_order` (the calling thread's place), `esia_draw_queue_discard`, `esia_draw_queue_clear`,
 `esia_draw_queue_release_thread`, `esia_draw_queue_set_frame` and `max_age` take over what is automatic. The painter
-`esia_draw_queue_painter` returns is the queue's: each call through it draws into the calling thread's batch, so one
-handle serves every thread for as long as the queue (keep it); destroying it does nothing, resetting it is refused.
+`esia_draw_queue_painter` returns belongs to the queue. One handle serves every thread for the lifetime of the queue.
+Destroying the handle does nothing and resetting it is refused.
+
+Draws and state changes start the calling thread's batch. The read-only queries `esia_painter_alpha`,
+`esia_painter_scale_factor`, `esia_painter_scaled`, `esia_painter_snap_to_pixel` and `esia_painter_measure_text`
+also work between batches. They use the queue defaults and frame density when idle and the thread's active
+state while drawing. They never publish an empty batch or remove a previous drawing. This also applies to
+the corresponding C# queries on `queue.Paint()`. Use `esia_draw_queue_clear` to take down a drawing explicitly.
 
 ## A frame
 
@@ -138,6 +144,12 @@ SVG, clips, masks, scales, a blur layer and a glow layer.
 A wrapped host target holds a reference to the host's object: `esia_device_destroy_target` it before the host resizes
 or releases it (`IDXGISwapChain::ResizeBuffers`). Wrapping the same object again returns the same target. The
 backends' own documents say more: `src/esia/rhi/<name>/include/esia/rhi/<name>.hpp`.
+
+On D3D12, wait for GPU completion before destroying swap-chain targets. Completed fenced frames release
+the references when the targets are destroyed. For unfenced host lists or targets destroyed earlier, call
+`esia_d3d12_release_deferred_after_idle(device)` (C API 1.2, C# `Device.ReleaseD3D12DeferredAfterIdle()`)
+before resizing. The call does not wait and rejects open frames and incomplete fences. The caller must
+ensure that all unfenced work has finished.
 
 ## C#
 

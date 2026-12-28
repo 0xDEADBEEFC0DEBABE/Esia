@@ -1,6 +1,7 @@
 // Esia OpenGL backend - runtime loading of the GL entry points (see gl_api.hpp)
 #include "gl_api.hpp"
 #include <cstdint>
+#include <string>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -21,6 +22,42 @@ namespace esia::rhi::opengl
         ESIA_GL_CORE(ESIA_GL_LOAD_CORE)
 #undef ESIA_GL_LOAD_CORE
         return missing == nullptr;
+    }
+
+    bool GlApi::LoadViewportState(const char* suffix)
+    {
+        LoadOptional(ViewportIndexedf, (std::string("glViewportIndexedf") + suffix).c_str());
+        LoadOptional(ScissorIndexed, (std::string("glScissorIndexed") + suffix).c_str());
+        LoadOptional(GetFloati_v, (std::string("glGetFloati_v") + suffix).c_str());
+        // Some ES contexts expose viewport arrays without independent draw buffers.
+        if (!Enablei)
+        {
+            LoadOptional(IsEnabledi, (std::string("glIsEnabledi") + suffix).c_str());
+            LoadOptional(Enablei, (std::string("glEnablei") + suffix).c_str());
+            LoadOptional(Disablei, (std::string("glDisablei") + suffix).c_str());
+        }
+        return ViewportIndexedf && ScissorIndexed && GetFloati_v && IsEnabledi && Enablei && Disablei;
+    }
+
+    bool GlApi::LoadDrawBufferState(const char* indexedSuffix, const char* blendSuffix)
+    {
+        if (indexedSuffix)
+        {
+            LoadOptional(IsEnabledi, (std::string("glIsEnabledi") + indexedSuffix).c_str());
+            LoadOptional(Enablei, (std::string("glEnablei") + indexedSuffix).c_str());
+            LoadOptional(Disablei, (std::string("glDisablei") + indexedSuffix).c_str());
+            LoadOptional(ColorMaski, (std::string("glColorMaski") + indexedSuffix).c_str());
+            if (!IsEnabledi || !Enablei || !Disablei || !ColorMaski)
+                return false;
+        }
+        if (blendSuffix)
+        {
+            LoadOptional(BlendFuncSeparatei, (std::string("glBlendFuncSeparatei") + blendSuffix).c_str());
+            LoadOptional(BlendEquationSeparatei, (std::string("glBlendEquationSeparatei") + blendSuffix).c_str());
+            if (!BlendFuncSeparatei || !BlendEquationSeparatei)
+                return false;
+        }
+        return true;
     }
 
 #if defined(_WIN32)

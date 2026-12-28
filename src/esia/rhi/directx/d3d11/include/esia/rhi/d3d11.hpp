@@ -7,8 +7,9 @@
 //   renderer.Render(drawData, &textures, target);
 //
 // * The device draws with the host's immediate context (FrameDesc::nativeContext stays null). With
-//   restoreHostState (the default) the context's pipeline state is saved at BeginFrame and restored at EndFrame, as
-//   WGT's D3D11 backend did; without it the context is cleared at BeginFrame and the host must not rely on any state
+//   restoreHostState (the default) the context's pipeline state is saved at BeginFrame and restored at EndFrame,
+//   including constant-buffer ranges where supported and SRVs aliasing a wrapped target in any shader stage.
+//   Without it the context is cleared at BeginFrame and the host must not rely on any state
 //   after Renderer::Render. ownsContext: the host draws nothing else with the context - no state is saved, cleared or
 //   put back (a frame's few microseconds of state calls).
 // * Needs feature level 11_0 (shader model 5) and d3dcompiler_47.dll: the shaders are compiled at runtime from the

@@ -32,12 +32,12 @@ every message to `HandleMessage`: a game). One `Platform` per window.
 | --- | --- | --- |
 | `WM_MOUSEMOVE` | `MouseMove(px / scale)` | UI units = client pixels / scale, converted on the window thread with the scale of the moment; unchanged positions are not queued |
 | `WM_[LRMX]BUTTONDOWN/DBLCLK/UP` | the button's position, then `Button` | `SetCapture` on the first button down, `ReleaseCapture` after the last up; a release without a press in the window is dropped; the core detects double clicks itself. A press a touch screen made (`GetMessageExtraInfo` carries `MI_WP_SIGNATURE` with the touch bit) is marked `InputEvent::touch`: scroll areas may take its drag over |
-| `WM_CAPTURECHANGED` | `Button(up)` for held buttons | only when the lost capture was the platform's (a dialog took it); a host's own capture is the host's |
-| `WM_MOUSELEAVE` (`TrackMouseEvent`) | `MouseMove(-1, -1)` | held back while captured; after the release, the platform checks whether the cursor is outside |
-| `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` | `Wheel(0, delta / 120)` / `Wheel(-delta / 120, 0)` | fractional notches (touchpads); x > 0 scrolls toward the left, like y > 0 toward the top (the core's `UpdateScroll`) |
+| `WM_CAPTURECHANGED` | `CancelButton` for held buttons | Only an unexpected loss of the platform's own capture cancels presses. `MouseReleased` and `MouseCanceled` are both set. Keyboard focus, held keys and composition are preserved. |
+| `WM_MOUSELEAVE` (`TrackMouseEvent`) | `MouseLeave()` | held back while captured; after the release, the platform checks whether the cursor is outside |
+| `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` | Position in UI units, then `Wheel(0, delta / 120)` / `Wheel(-delta / 120, 0)` | The position comes from the message's screen coordinates, including the first wheel event after focus returns. Fractional notches are preserved. |
 | `WM_(SYS)KEYDOWN/UP` | `KeyEvent(key, down, mods)` | left / right from the scan code or extended bit; mods from `GetKeyState` (the keyboard as of that message); auto-repeat dropped (the core repeats); `VK_PROCESSKEY` dropped (the IME's key) and its release too; both shifts released on one key-up |
 | `WM_CHAR` | `TextEvent(utf8)` | UTF-16 surrogate pairs joined; control characters (< 0x20, DEL) are keys, not text |
-| `WM_SETFOCUS` / `WM_KILLFOCUS` | `FocusEvent` | on focus loss the window thread also forgets its held keys / buttons, releases its capture and ends a composition |
+| `WM_SETFOCUS` / `WM_KILLFOCUS` | `FocusEvent` | Focus loss clears the last mouse position and held keys and buttons, releases capture and ends composition. A newly bound context receives current window focus and its own first pointer position. |
 | `WM_IME_COMPOSITION` | `TextEvent(result)`, then `Composition(string, caret in UTF-8 bytes)` | `GCS_RESULTSTR`, `GCS_COMPSTR`, `GCS_CURSORPOS` |
 | `WM_IME_ENDCOMPOSITION` | `Composition("", 0)` | |
 | `WM_SIZE`, `WM_DPICHANGED` | `Platform::Frame()` | the UI thread builds `FrameParams` from them (below) |
@@ -90,7 +90,7 @@ and hold as the right one). The core has no pointer events (id, type, pressure, 
 | `Platform(const Desc&)` | any | `inlineComposition`, `imeOnlyForTextInput`, `cursor` (`CursorMode::Always / WhenCapturing / Never`), `uiScale` |
 | `bool Attach(void* hwnd)` / `void Detach()` | window | serve / stop serving a window (a destroyed window detaches itself) |
 | `bool HandleMessage(hwnd, msg, wparam, lparam, intptr_t* result)` | window | first in the window procedure; true = return `*result`, skip `DefWindowProc` |
-| `void SetContext(Context*)` | UI | where input goes; `SetContext(nullptr)` returns once nothing is being queued into the old one |
+| `void SetContext(Context*)` | UI | When the receiver changes on an attached window, the old context queues focus loss to cancel its presses and composition. The new one receives the window's current focus. Rebinding the same context preserves held input. |
 | `FrameInfo Frame()` | any | client pixels, `dpiScale`, `scale`, `minimized`, `focused`; `Params(time)` -> `FrameParams` |
 | `void ApplyRequests(const PlatformRequests&)` | UI | after `EndFrame` |
 | `void Configure(ContextDesc&)` | before the context | clipboard callbacks (UTF-8 <-> UTF-16, `\n` <-> `\r\n`) and the user's double-click time and key repeat (Control Panel) |
@@ -139,7 +139,9 @@ The header states them; in short, as WGT's demo had them:
    inside a modal loop would make it wait); requests cross as one posted, registered message (not `WM_APP`: a host
    window may use those).
 3. Input crosses through `Context::QueueInput` (thread-safe); the platform holds a mutex while queueing, which is what
-   lets `SetContext(nullptr)` guarantee that the context can be destroyed right after it.
+   lets `SetContext(nullptr)` guarantee that the context can be destroyed right after it. Keep the old context
+   alive until the switch returns. A retained context processes its cancellation on the input queue, even if
+   reattached before the next frame. The window keeps its real capture until the last release or capture loss.
 4. `Frame`, the capture flags and `CloseRequested` are atomics / a small mutex: any thread.
 5. Shutdown of an app window: the render thread leaves its loop on `CloseRequested`, calls `SetContext(nullptr)`,
    releases the renderer, the device and the swap chain / surface, and only then `DestroyAppWindow`; the window

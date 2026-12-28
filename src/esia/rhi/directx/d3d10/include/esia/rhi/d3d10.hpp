@@ -9,7 +9,8 @@
 //   at runtime with d3dcompiler_47.dll and cached per process. FX instances reach the shaders as an RGBA32F texture
 //   (Caps::fxStorage = Texture): SM4 has no structured buffers.
 // * The device draws with the host's device (FrameDesc::nativeContext stays null). With restoreHostState (the
-//   default) the pipeline state is saved at BeginFrame and restored at EndFrame.
+//   default) the pipeline state is saved at BeginFrame and restored at EndFrame. This includes SRVs aliasing
+//   a wrapped target in any shader stage, even outside the slots Esia uses.
 // * WrapRenderTarget returns the same texture for the same view; the texture holds a reference to the view:
 //   DestroyTexture it before IDXGISwapChain::ResizeBuffers. It is sampleable (the no-copy capture path) when the
 //   resource has D3D10_BIND_SHADER_RESOURCE, one sample, and storage that is not a typed sRGB format.

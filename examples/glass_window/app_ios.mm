@@ -6,7 +6,7 @@
 // screen's, so UI units are points). A relative --screenshot path is in the app's Documents directory.
 //
 // Touch: the first finger is the mouse - down is the left button, lifted it leaves (nothing stays hovered). A touch the
-// system takes over (a two-finger scroll, a system gesture) cancels the press as a focus loss does, so it is no click.
+// system takes over (a two-finger scroll, a system gesture) cancels the press while retaining keyboard focus.
 // The press is marked as a finger's (InputEvent::touch): esia::ui scrolls a drag along a scroll area from anywhere, a
 // row or a slider included, without pressing them; two fingers scroll anywhere (the wheel). Text: while the UI
 // wants text input, a hidden text field has the keyboard: what the keyboard commits goes to the UI as text, an input
@@ -426,9 +426,7 @@ namespace glass
     (void)event;
     if (!finger_ || ![touches containsObject:finger_])
         return;
-    // the system took the touch: the press is cancelled (a focus loss releases it as canceled), not clicked
-    [self queue:esia::InputEvent::FocusEvent(false)];
-    [self queue:esia::InputEvent::FocusEvent(true)];
+    [self queue:esia::InputEvent::CancelButton(esia::MouseButton::Left)];
     [self queue:esia::InputEvent::MouseLeave()];
     finger_ = nil;
 }

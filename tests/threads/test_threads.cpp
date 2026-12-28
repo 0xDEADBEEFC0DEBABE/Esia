@@ -520,6 +520,7 @@ ESIA_TEST(Threads, QueueDrawsOnAfterTheThreadReleasedItsText)
         queue.AddText(Vec2(4, 4), Col32(255, 255, 255), "first task");
         queue.Paint().Text(Vec2(4, 24), t.font, Color(1, 1, 1, 1), "first task, painter");
         t.system->ReleaseThread();   // the task is done: its text state goes
+        ESIA_CHECK(queue.MeasureText(t.font, "second task").x > 0);   // measurement cannot use the released worker
         queue.AddText(Vec2(4, 44), Col32(255, 255, 255), "second task \xE6\xB6\xB2");
         queue.Paint().Text(Vec2(4, 64), t.font, Color(1, 1, 1, 1), "second task, painter");
         queue.Commit();
@@ -667,6 +668,238 @@ ESIA_TEST(Threads, TextStressWhileTheAtlasStartsOver)
         th.join();
     std::printf("  %d frames composed while 4 threads drew\n", frames);
     ESIA_CHECK(frames > 10);
+}
+
+ESIA_TEST(Threads, DrawQueueQueriesFollowTheCallingThread)
+{
+    text::FreeTypeDesc desc;
+    desc.rendering = text::TextRendering::Crisp();
+    Text t(desc);
+    DrawQueue queue({t.system.get(), t.font});
+    const Rect clip(0, 0, 320, 240);
+    queue.SetFrame({clip, 1, 0});
+    queue.Commit();
+    queue.Paint().SetAlpha(0.25f);
+    std::thread worker([&] {
+        // A read on another thread uses the default painter, then tracks that thread's open batch.
+        ESIA_CHECK(queue.Alpha() == 1);
+        for (float scale : {1.0f, 1.5f, 2.0f})
+        {
+            queue.SetFrame({clip, scale, 1});
+            const Vec2 size = queue.MeasureText(t.font, "Width");
+            const auto epoch = ThreadBatchEpoch();
+            ESIA_CHECK(size.x > 0 && queue.MeasureText(t.font, "Width") == size && ThreadBatchEpoch() == epoch);
+            queue.Commit();   // no drawing to publish
+            const auto actual = queue.Paint().Text(Vec2(), t.font, Color::Black(), "Width");
+            ESIA_CHECK(size == actual && ThreadBatchEpoch() == epoch);
+            queue.Discard();
+            // A pool can release the measuring worker between tasks. Its successor needs the same
+            // hinted advances both for another measurement and when drawing immediately.
+            ESIA_CHECK(queue.MeasureText(t.font, "Width") == size);
+            queue.Commit();
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                // Several releases with no intervening re-measurement can reuse a worker address.
+                for (int i = 0; i < 4; ++i)
+                {
+                    const auto generation = t.system->DrawGeneration();
+                    const auto tiles = t.system->TileGeneration();
+                    t.system->ReleaseThread();
+                    ESIA_CHECK(t.system->DrawGeneration() != generation && t.system->TileGeneration() == tiles);
+                }
+                if (pass == 0)
+                    ESIA_CHECK(queue.MeasureText(t.font, "Width") == size);
+            }
+            ESIA_CHECK(queue.Paint().Text(Vec2(), t.font, Color::Black(), "Width") == size);
+            queue.Paint().SetAlpha(0.5f);
+            queue.Paint().PushScale(Vec2(1, 1), 2);
+            DrawQueue more[5];
+            for (auto& other : more)
+                other.Commit();   // displace the current queue from the producer cache
+            ESIA_CHECK(queue.Alpha() == 0.5f && queue.ScaleFactor() == 2);
+            ESIA_CHECK(queue.Scaled(Vec2(3, 4)) == Vec2(5, 7));
+            queue.Paint().PopScale();
+            queue.Discard();
+        }
+        queue.ReleaseThread();
+    });
+    worker.join();
+    ESIA_CHECK(queue.Alpha() == 0.25f && queue.ScaleFactor() == 1);
+    ESIA_CHECK(queue.SnapToPixel(2.3f) == 2);   // the calling thread still has its first frame
+    queue.Discard();
+    ESIA_CHECK(queue.SnapToPixel(2.3f) == 2.5f);
+}
+
+ESIA_TEST(Threads, OpenQueueKeepsRasterParamsAcrossWorkerRelease)
+{
+    text::FreeTypeDesc desc;
+    desc.rendering = text::TextRendering::Crisp();
+    Text t(desc);
+    const Rect clip(0, 0, 320, 240);
+    for (bool applicationFrame : {false, true})
+    {
+        std::thread pool([&] {
+            DrawQueue queue({t.system.get(), t.font});
+            queue.SetFrame({clip, applicationFrame ? 2.0f : 1.5f, 10.0});
+            if (applicationFrame)
+                t.system->NewFrame({1.5f, 3.0});
+            queue.Commit();
+            const Vec2 first = queue.Paint().Text({}, t.font, Color::Black(), "Width");
+            const auto epoch = ThreadBatchEpoch();
+            const auto generation = t.system->DrawGeneration();
+            // The next queue frame may already have been delivered. This open batch must keep
+            // its original density and pins rather than pick that one up or revert to 1x.
+            queue.SetFrame({clip, 1.0f, 11.0});
+            t.system->ReleaseThread();
+            t.system->ReleaseThread();
+            ESIA_CHECK(queue.MeasureText(t.font, "Width") == first);
+            ESIA_CHECK(t.system->DrawGeneration() != generation);
+            ESIA_CHECK(queue.Paint().Text({0, 24}, t.font, Color::Black(), "Width") == first);
+            t.system->ReleaseThread();
+            ESIA_CHECK(queue.Paint().Text({0, 48}, t.font, Color::Black(), "Width") == first);
+            ESIA_CHECK(ThreadBatchEpoch() == epoch);
+            queue.Commit();
+            DrawData dd;
+            dd.displaySize = {320, 240};
+            queue.Compose(dd);
+            ESIA_CHECK(dd.lists.size() == 1 && dd.lists[0]->Quads().size() == 15);
+            t.system->ReleaseThread();
+            EndThreadBatch().Release();
+            const Vec2 unscaled = t.system->Measure(t.font, "Width").size;
+            t.system->NewFrame({1.0f, 12.0});
+            ESIA_CHECK(t.system->Measure(t.font, "Width").size == unscaled);
+            ESIA_CHECK(std::fabs(first.x - unscaled.x) > 0.1f);
+            queue.ReleaseThread();
+        });
+        pool.join();
+    }
+}
+
+ESIA_TEST(Threads, DrawQueueSurvivesProducerCacheEviction)
+{
+    // Exercise the cache boundary and two misses. Use fresh queues for each operation so that the
+    // first queue is always the least recently drawn into, even if the operation itself fills a slot.
+    enum Action { Compose, Discard, ReleaseOpen, ReleaseCommitted, Clear };
+    for (int count : {4, 5, 6})
+        for (Action action : {Compose, Discard, ReleaseOpen, ReleaseCommitted, Clear})
+        {
+            DrawQueue queues[6];
+            auto& first = queues[0];
+            auto expect = [&](int lists) {
+                DrawData dd;
+                dd.displaySize = Vec2(320, 240);
+                first.Compose(dd);
+                ESIA_CHECK((int)dd.lists.size() == lists);
+                ESIA_CHECK(first.Threads() == lists);
+            };
+            for (int i = 0; i < count; ++i)
+            {
+                queues[i].AddRectFilled(Vec2(4, 4), Vec2(12, 12), 0xFFFFFFFFu);
+                if (action == ReleaseCommitted || action == Clear)
+                    queues[i].Commit();
+            }
+            if (action == Discard)
+            {
+                first.Discard();
+                first.Commit();
+            }
+            else if (action == ReleaseOpen || action == ReleaseCommitted)
+                first.ReleaseThread();
+            else if (action == Clear)
+            {
+                expect(1);
+                first.Clear();
+            }
+            expect(action == Compose ? 1 : 0);
+
+            // Reuse the queue after the handover, including a new producer after ReleaseThread.
+            first.AddRectFilled(Vec2(20, 20), Vec2(28, 28), 0xFFFFFFFFu);
+            first.Commit();
+            expect(1);
+            first.Clear();
+            expect(0);
+        }
+}
+
+ESIA_TEST(Threads, DrawQueueReordersPublishedListsWithoutRedrawing)
+{
+    DrawQueue queue;
+    std::atomic<bool> ready{false}, done{false};
+    std::thread other([&] {
+        queue.AddRectFilled(Vec2(40, 40), Vec2(48, 48), 0xFFFFFFFFu);
+        queue.Commit();
+        ready = true;
+        while (!done.load())
+            std::this_thread::yield();
+    });
+    while (!ready.load())
+        std::this_thread::yield();
+    queue.AddRectFilled(Vec2(10, 10), Vec2(18, 18), 0xFFFFFFFFu);
+    queue.Commit();
+    DrawData dd;
+    dd.displaySize = Vec2(320, 240);
+    queue.Compose(dd);
+    ESIA_CHECK(dd.lists.size() == 2 && queue.Threads() == 2);
+    if (dd.lists.size() == 2)
+    {
+        const DrawList* mine = dd.lists[1];
+        const DrawList* theirs = dd.lists[0];
+        queue.SetOrder(-1);
+        dd.lists.clear();
+        queue.Compose(dd);
+        ESIA_CHECK(dd.lists.size() == 2 && dd.lists[0] == mine && dd.lists[1] == theirs);
+        ESIA_CHECK(queue.Threads() == 2);
+        queue.Clear();
+        dd.lists.clear();
+        queue.Compose(dd);
+        ESIA_CHECK(dd.lists.size() == 1 && dd.lists[0] == theirs && queue.Threads() == 1);
+    }
+    done = true;
+    other.join();
+}
+
+ESIA_TEST(Threads, DrawQueueCountsOnlyVisibleBatches)
+{
+    struct Pins final : PinOwner
+    {
+        int count = 0;
+        void Repin(void*) override { ++count; }
+        void Unpin(void*) override { --count; }
+    } pins, cleared;
+    DrawQueueDesc desc;
+    desc.maxAge = 0.001;
+    DrawQueue queue(desc);
+    DrawData dd;
+    dd.displaySize = Vec2(320, 240);
+    DrawList background;
+    dd.lists.push_back(&background);
+    auto draw = [&](Pins& owner) {
+        queue.AddRectFilled(Vec2(4, 4), Vec2(12, 12), 0xFFFFFFFFu);
+        owner.count += PinInThreadBatch(&owner, &owner);
+    };
+    draw(pins);
+    queue.Compose(dd);
+    EndThreadBatch().Release();   // only the queue's lease remains
+    ESIA_CHECK(queue.Threads() == 1 && dd.lists.size() == 2);
+    ESIA_CHECK(pins.count == 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    dd.lists.resize(1);
+    queue.Compose(dd);
+    ESIA_CHECK(queue.Threads() == 0 && dd.lists.size() == 1 && dd.lists[0] == &background);
+    ESIA_CHECK(pins.count == 0);
+
+    draw(pins);   // a new publication after expiry
+    queue.Compose(dd);
+    EndThreadBatch().Release();
+    ESIA_CHECK(queue.Threads() == 1 && dd.lists.size() == 2 && pins.count == 1);
+    queue.Commit();   // explicit commits, even if the test stalls before Clear
+    draw(cleared);
+    queue.Clear();   // erase the open batch, retaining the previous list through the end of its frame
+    EndThreadBatch().Release();
+    ESIA_CHECK(pins.count == 1 && dd.lists.size() == 2 && !dd.lists.back()->Empty());
+    dd.lists.resize(1);
+    queue.Compose(dd);
+    ESIA_CHECK(queue.Threads() == 0 && dd.lists.size() == 1 && pins.count == 0 && cleared.count == 0);
 }
 
 ESIA_TEST(Threads, OneThreadDrawsIntoManyQueues)

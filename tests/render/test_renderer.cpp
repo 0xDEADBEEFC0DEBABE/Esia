@@ -792,6 +792,55 @@ ESIA_TEST(Renderer, UnchangedCapturesAreReused)
     ESIA_CHECK(NoErrors(s.dev));
 }
 
+// An upload changes the pixels under glass without changing a single draw command. Updating another texture
+// drawn outside the capture leaves it valid. Exercise every kind of textured draw, with either geometry path.
+ESIA_TEST(Renderer, StaticCapturesFollowTextureUpdates)
+{
+    for (bool direct : {false, true})
+        for (DrawCmdKind kind : {DrawCmdKind::Geometry, DrawCmdKind::Quads, DrawCmdKind::Fx})
+        {
+            Caps caps;
+            caps.baseVertex = direct;
+            Setup s(caps);
+            TextureRegistry reg;
+            const auto format = kind == DrawCmdKind::Quads ? TextureFormat::Alpha8 : TextureFormat::RGBA8;
+            const TextureId under = reg.Create({format, 2, 2});
+            const TextureId outside = reg.Create({TextureFormat::RGBA8, 1, 1});
+            DrawList dl = MakeList();
+            Painter p(dl);
+            const Rect image(10, 10, 150, 150);
+            if (kind == DrawCmdKind::Quads)
+                dl.AddCoverageQuad(under, image, Vec2(0, 0), Vec2(1, 1), 0xFFFFFFFFu);
+            else
+                p.Image(under, image, kind == DrawCmdKind::Fx ? 8.0f : 0.0f);
+            p.Image(outside, Rect(360, 10, 390, 40), 0);
+            p.Rect(Rect(30, 30, 130, 130), Style().Radius(16).Glass(Glass(10)));
+            Renderer r(s.dev);
+            RenderParams still;
+            still.targetStatic = true;
+            const DrawData dd = Data({&dl});
+            auto check = [&](bool reuse) {
+                ESIA_CHECK(r.Render(dd, &reg, s.target, still));
+                ESIA_CHECK(r.Stats().backdropCaptures == (reuse ? 0 : 1));
+                ESIA_CHECK(r.Stats().reusedCaptures == (reuse ? 1 : 0));
+            };
+            check(false);
+            check(true);
+            const std::uint8_t texel[] = {255, 0, 0, 255};
+            ESIA_CHECK(reg.Update(outside, 0, 0, 1, 1, texel));
+            check(true);
+            ESIA_CHECK(reg.Update(under, 0, 0, 1, 1, texel));
+            check(false);
+            ESIA_CHECK(reg.Update(under, 1, 1, 1, 1, texel));
+            check(false);
+            check(true);
+            reg.Destroy(under);   // the same draw now samples the fallback
+            check(false);
+            check(true);
+            ESIA_CHECK(NoErrors(s.dev));
+        }
+}
+
 // Captures share the copy and the pyramid, so the next one writes over a capture's margins - glass on glass, or glass
 // beside glass. A capture whose content stays the same is copied aside, then brought back from that copy (a few
 // copies, no pyramid pass) when something wrote over it: frame 1 takes both, frame 2 takes both again into their
@@ -1041,6 +1090,44 @@ ESIA_TEST(Renderer, VariantsCompilingInTheBackgroundDrawWithAReadyPipeline)
     r.Render(Data({&filled}), nullptr, target);
     ESIA_CHECK(NoErrors(dev) && r.Stats().fxPendingVariants == 1);
     ESIA_CHECK(Lines(dev, "features=0x1 background") == 1 && Lines(dev, "pipeline #" + std::to_string(variant)) == 1);
+}
+
+ESIA_TEST(Renderer, TargetChangesInvalidateIncompatibleCaptures)
+{
+    for (int mode : {0, 1, 2})
+    {
+        Setup s;
+        TextureDesc d;
+        d.width = 400;
+        d.height = 300;
+        d.usage = TextureUsage_RenderTarget | TextureUsage_Sampled;
+        const Texture sampleOnly = s.dev.CreateTexture(d, nullptr, 0);
+        d.usage = TextureUsage_RenderTarget | TextureUsage_CopySrc;
+        const Texture copyOnly = s.dev.CreateTexture(d, nullptr, 0);
+        DrawList dl = MakeList();
+        GlassScene(dl, 0);
+        const DrawData dd = Data({&dl});
+        Renderer r(s.dev);
+        RenderParams params;
+        params.targetStatic = mode == 1;
+        params.backdropReuseFrames = mode == 2 ? 3 : 0;
+        ESIA_CHECK(r.Render(dd, nullptr, s.target, params));
+        const std::uint32_t full = IdIn(s.dev, "backdrop-copy"), half = IdIn(s.dev, "pyramid-1");
+        ESIA_CHECK(full && half && full != half);
+        for (Texture target : {sampleOnly, s.target, copyOnly, sampleOnly, copyOnly, s.target})
+        {
+            s.dev.ClearLog();
+            ESIA_CHECK(r.Render(dd, nullptr, target, params));
+            ESIA_CHECK(r.Stats().reusedCaptures == 0 && r.Stats().backdropCaptures == 1);
+            ESIA_CHECK(r.Stats().directCaptures == (target == sampleOnly ? 1 : 0));
+            ESIA_CHECK(Lines(s.dev, "texture t1 #" + std::to_string(target == sampleOnly ? half : full)) >= 1);
+            ESIA_CHECK(NoErrors(s.dev));
+            // With the new path established, normal reuse still works.
+            ESIA_CHECK(r.Render(dd, nullptr, target, params));
+            ESIA_CHECK(r.Stats().reusedCaptures == (mode ? 1 : 0));
+            ESIA_CHECK(NoErrors(s.dev));
+        }
+    }
 }
 
 ESIA_TEST(Renderer, TargetsThatCannotBeCopied)

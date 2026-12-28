@@ -380,10 +380,9 @@ namespace esia::platform::android
             case AMOTION_EVENT_ACTION_POINTER_DOWN:
                 if (!scrolling && AMotionEvent_getPointerCount(e) >= 2)
                 {
-                    // the press becomes a scroll: cancelled, not clicked (a focus loss releases it as canceled)
+                    // Only the finger press ends. A hardware keyboard and the IME stay active.
                     scrolling = true;
-                    Queue(InputEvent::FocusEvent(false));
-                    Queue(InputEvent::FocusEvent(true));
+                    Queue(InputEvent::CancelButton(MouseButton::Left));
                     scrollLast = (pos(0) + pos(1)) * 0.5f;
                     Queue(InputEvent::MouseMove(scrollLast));
                 }
@@ -414,8 +413,8 @@ namespace esia::platform::android
                 scrolling = false;
                 break;
             case AMOTION_EVENT_ACTION_CANCEL:
-                Queue(InputEvent::FocusEvent(false));
-                Queue(InputEvent::FocusEvent(true));
+                if (mouseFinger >= 0 && !scrolling)
+                    Queue(InputEvent::CancelButton(MouseButton::Left));
                 Queue(InputEvent::MouseLeave());
                 mouseFinger = -1;
                 scrolling = false;

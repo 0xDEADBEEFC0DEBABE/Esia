@@ -9,6 +9,18 @@ namespace esia
     const InputState::ButtonState InputState::kUp{};
     const InputState::KeyState InputState::kKeyUp{};
 
+    void InputState::ButtonState::Cancel()
+    {
+        if (!down)
+            return;
+        // A press canceled before it was seen must not activate even a press-on-click item. The next
+        // press waits for its own frame and starts a new click sequence.
+        down = clicked = false;
+        released = canceled = changed = true;
+        clickCount = 0;
+        lastClickTime = -1e9;
+    }
+
     void InputState::NewFrame(double time, std::vector<InputEvent>& events)
     {
         // the first frame has no previous one (its time may well be 0); a clock going backwards gives 0, not < 0
@@ -19,20 +31,35 @@ namespace esia
             b.clicked = b.released = b.canceled = b.changed = false;
         for (KeyState& k : keys_)
             k.pressed = k.released = k.changed = false;
-        wheel_ = Vec2(0, 0);
+        wheel_ = scrollWheel_ = Vec2(0, 0);
         text_.clear();
 
         std::size_t used = 0;
-        while (used < events.size() && Apply(events[used]))
-            ++used;
+        while (used < events.size())
+        {
+            if (Apply(events[used]))
+            {
+                ++used;
+                continue;
+            }
+            // A move normally waits after a press. If the moves run straight into focus loss,
+            // the position is invalidated and the unseen press canceled. Do not delay that
+            // cancellation or skip over any intervening release, key or text.
+            if (events[used].type != InputEvent::Type::MousePos ||
+                std::none_of(mouse_.begin(), mouse_.end(), [](const ButtonState& b) { return b.changed && b.down; }))
+                break;
+            std::size_t next = used + 1;
+            while (next < events.size() && events[next].type == InputEvent::Type::MousePos)
+                ++next;
+            if (next == events.size() || events[next].type != InputEvent::Type::Focus || events[next].down)
+                break;
+            used = next;
+        }
         events.erase(events.begin(), events.begin() + (std::ptrdiff_t)used);
 
         const bool prevValid = mousePrev_.x != kNoMousePos && mousePrev_.y != kNoMousePos;
         mouseDelta_ = (MouseValid() && prevValid) ? mousePos_ - mousePrev_ : Vec2(0, 0);
         mousePrev_ = mousePos_;
-        for (ButtonState& b : mouse_)
-            if (b.down && MouseValid() && b.clickPos.x != kNoMousePos)
-                b.maxDistSq = std::max(b.maxDistSq, LengthSq(mousePos_ - b.clickPos));
     }
 
     bool InputState::Apply(const InputEvent& e)
@@ -45,6 +72,12 @@ namespace esia
                 if (b.changed)
                     return false;
             mousePos_ = e.pos;
+            // A pointer can cross the drag threshold and return between frames. Remember the
+            // farthest sample, but let MouseDragDelta report the current displacement.
+            if (MouseValid())
+                for (ButtonState& b : mouse_)
+                    if (b.down && b.clickPos.x != kNoMousePos && b.clickPos.y != kNoMousePos)
+                        b.maxDistSq = std::max(b.maxDistSq, LengthSq(mousePos_ - b.clickPos));
             return true;
         case InputEvent::Type::MouseButton:
         {
@@ -75,8 +108,13 @@ namespace esia
                 b.released = true;
             return true;
         }
+        case InputEvent::Type::MouseCancel:
+            if ((std::size_t)e.button < mouse_.size())
+                mouse_[(std::size_t)e.button].Cancel();
+            return true;
         case InputEvent::Type::MouseWheel:
             wheel_ += e.wheel;
+            scrollWheel_ += (mods_ & Mod_Shift) ? Vec2(e.wheel.x + e.wheel.y, 0.0f) : e.wheel;
             return true;
         case InputEvent::Type::Key:
         {
@@ -122,25 +160,19 @@ namespace esia
             focused_ = e.down;
             if (!focused_)
             {
-                // Nothing stays stuck down when the window loses focus mid-press. The releases are canceled and the
-                // position is invalidated: a button under the last known position must not see "released while
-                // hovered" and press. (A second change of the button in this frame waits for the next one.)
+                // Cancel all presses and invalidate the last position until a new one arrives.
                 for (ButtonState& b : mouse_)
-                    if (b.down)
-                    {
-                        b.down = false;
-                        b.released = b.canceled = b.changed = true;
-                        b.clickCount = 0;
-                        b.lastClickTime = -1e9;
-                    }
+                    b.Cancel();
                 mousePos_ = Vec2(kNoMousePos, kNoMousePos);
                 for (KeyState& k : keys_)
                     if (k.down)
                     {
-                        k.down = false;
-                        k.released = true;
+                        k.down = k.pressed = false;
+                        k.released = k.changed = true;
                     }
                 mods_ = 0;
+                composition_.clear();
+                compositionCursor_ = compositionTarget_[0] = compositionTarget_[1] = 0;
             }
             return true;
         }
@@ -149,7 +181,7 @@ namespace esia
 
     Vec2 InputState::MouseDragDelta(MouseButton b, float threshold) const
     {
-        if (!MouseDragging(b, threshold))
+        if (!MouseValid() || !MouseDragging(b, threshold))
             return Vec2(0, 0);
         return mousePos_ - Button(b).clickPos;
     }
@@ -157,7 +189,7 @@ namespace esia
     bool InputState::MouseDragging(MouseButton b, float threshold) const
     {
         const ButtonState& s = Button(b);
-        if (!s.down)
+        if (!s.down || s.clickPos.x == kNoMousePos || s.clickPos.y == kNoMousePos)
             return false;
         if (threshold < 0.0f)
             threshold = config.dragThreshold;

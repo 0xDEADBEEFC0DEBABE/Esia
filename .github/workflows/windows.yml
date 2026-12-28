@@ -31,18 +31,13 @@ env:
     esia_rhi_vulkan_tests|esia_conformance_vulkan.*|esia_hdr_vulkan|esia_c_api_render_vulkan:mesa-dist-win's lavapipe corrupts its own heap on Windows (page heap:
     corrupted start stamp in RtlFreeHeap from vulkan_lvp.dll's vkFreeMemory and its queue thread, with or without the
     validation layer); the same tests are clean under AddressSanitizer with lavapipe on Linux
-  # Scenes that fail only on WARP: recorded with their numbers, not hidden by a wider tolerance
-  KNOWN_WARP: >-
-    esia_conformance_d3d12(_frames)?:glow_layer:WARP's D3D12 only - a 1-pixel column (x 133, y 42-111) of glow from
-    elsewhere in the layer, max delta 235 on 0.081 % of the pixels; D3D10 / D3D11 on the same WARP are within 1, and
-    D3D12 on NVIDIA passes
-  KNOWN_WARP_PATHS: >-
-    esia_conformance_d3d12(_frames)?:path_strokes|path_stroke_rows|path_lines|path_line_rows:WARP's D3D12 only, as in
-    glow_layer - glow from elsewhere in the layer: dashed 1-pixel columns along a stripe under path_strokes' glow (max
-    delta 118, 127 with frames in flight, on 0.08 - 0.12 % of the pixels) and with frames in flight one row (y 85)
-    under path_lines' (max delta 217 on 0.28 %); D3D10 / D3D11 on the same WARP have none of it, nor D3D12 on NVIDIA
-    or on a newer WARP
-  VULKAN_SDK_VERSION: 1.3.296.0
+  # D3D12 conformance uses Microsoft's newer WARP to avoid the Server 2022 glow artifacts.
+  WARP_VERSION: '1.0.23'
+  WARP_PACKAGE_SHA256: 700769c2beeea43561f0a0e4337532fbd712be37db8a005ab72f17823f34f3f5
+  # SDK and Runtime zip digests from https://vulkan.lunarg.com/sdk/files.json?platform=windows
+  VULKAN_SDK_VERSION: 1.4.357.0
+  VULKAN_SDK_SHA256: 81f474711e9042f4cd22b31b2f7a8870db2e428b21586fb43dd80150be97310d
+  VULKAN_RT_SHA256: a14672efed15aafc7f5a16572d35cd3a3416eadf670aeee3cdf50ee32d5fbf83
   MESA_DIST_WIN_VERSION: 26.2.3          # github.com/pal1000/mesa-dist-win release
   VCPKG_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-archives
   # D3D10 / 11 / 12 on WARP (the runners have no GPU), with the debug layer when the Graphics Tools are installed
@@ -73,6 +68,11 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+
+      - name: .NET SDK for the C and C# rendering comparison
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
 
       - name: MSVC environment (x64)
         uses: ilammy/msvc-dev-cmd@v1
@@ -123,13 +123,15 @@ jobs:
         run: |
           $v = $env:VULKAN_SDK_VERSION
           $dir = "${{ runner.temp }}/vulkan-sdk-installer"
-          $exe = "$dir/VulkanSDK-$v-Installer.exe"
+          $exe = "$dir/vulkan_sdk.exe"
           if (-not (Test-Path $exe)) {
             New-Item -ItemType Directory -Force $dir | Out-Null
-            Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/VulkanSDK-$v-Installer.exe" -OutFile $exe
+            Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/vulkan_sdk.exe" -OutFile $exe
           }
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $env:VULKAN_SDK_SHA256) { throw "Unexpected Vulkan SDK $v digest" }
           $root = "C:/VulkanSDK/$v"
           & $exe --root $root --accept-licenses --default-answer --confirm-command install | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK installer exited with $LASTEXITCODE" }
           if (-not (Test-Path "$root/Include/vulkan/vulkan.h")) { throw "Vulkan SDK: $root/Include/vulkan/vulkan.h missing" }
           "VULKAN_SDK=$root" >> $env:GITHUB_ENV
           # the explicit layers of the SDK, whether or not the installer registered them
@@ -137,13 +139,14 @@ jobs:
           # the loader (vulkan-1.dll): the SDK installer does not install it; the runtime components of the same
           # version do, next to the executables' PATH
           if (-not (Test-Path "$env:WINDIR/System32/vulkan-1.dll")) {
-            $zip = "$dir/VulkanRT-$v-Components.zip"
+            $zip = "$dir/VulkanRT-X64-$v-Components.zip"
             if (-not (Test-Path $zip)) {
-              Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/VulkanRT-$v-Components.zip" -OutFile $zip
+              Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/VulkanRT-X64-$v-Components.zip" -OutFile $zip
             }
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:VULKAN_RT_SHA256) { throw "Unexpected Vulkan runtime $v digest" }
             7z x -y "-o${{ runner.temp }}/vulkan-rt" $zip | Out-Null
-            $loader = Get-ChildItem -Recurse "${{ runner.temp }}/vulkan-rt" -Filter vulkan-1.dll | Where-Object { $_.DirectoryName -match 'x64' } | Select-Object -First 1
-            if (-not $loader) { throw "VulkanRT-$v-Components.zip: no x64 vulkan-1.dll" }
+            $loader = Get-ChildItem -Recurse "${{ runner.temp }}/vulkan-rt" -Filter vulkan-1.dll | Where-Object { $_.Directory.Name -eq 'x64' } | Select-Object -First 1
+            if (-not $loader) { throw "VulkanRT-X64-$v-Components.zip: no x64 vulkan-1.dll" }
             $loader.DirectoryName >> $env:GITHUB_PATH
             "loader: $($loader.FullName)" | Tee-Object logs/vulkan-sdk.txt
           } else {
@@ -181,6 +184,24 @@ jobs:
           Get-ItemProperty -Path $key | Out-String | Tee-Object -Append logs/mesa.txt
           Get-ItemProperty -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\ExplicitLayers' -ErrorAction SilentlyContinue | Out-String | Tee-Object -Append logs/mesa.txt
           "MESA_X64=$dir/x/x64" >> $env:GITHUB_ENV
+
+      - name: Pinned WARP for D3D12 conformance
+        run: |
+          $v = $env:WARP_VERSION
+          $file = "$env:RUNNER_TEMP/warp.nupkg"
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/$v/microsoft.direct3d.warp.$v.nupkg" -OutFile $file
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $env:WARP_PACKAGE_SHA256) { throw "Unexpected WARP package digest" }
+          $dir = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/warp"
+          $dll = Join-Path $dir.FullName 'd3d10warp.dll'
+          $package = [System.IO.Compression.ZipFile]::OpenRead($file)
+          try {
+            $entry = $package.GetEntry('build/native/bin/x64/d3d10warp.dll')
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dll, $true)
+          } finally {
+            $package.Dispose()
+          }
+          "ESIA_TEST_WARP_DLL=$dll" >> $env:GITHUB_ENV
+          (Get-Item $dll).VersionInfo | Format-List | Tee-Object logs/warp.txt
 
       # ---- FreeType + HarfBuzz from the runner's vcpkg (binary packages cached, keyed by the vcpkg commit)
       - name: vcpkg commit
@@ -224,7 +245,8 @@ jobs:
           if ('${{ matrix.preset }}' -eq 'windows-clang-cl') {
             $chain = @("-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=$env:GITHUB_WORKSPACE/cmake/toolchains/clang-cl-windows.cmake")
           }
-          cmake --preset ${{ matrix.preset }} -DESIA_WERROR=ON `
+          cmake --preset ${{ matrix.preset }} -DESIA_WERROR=ON -DESIA_DOTNET_TESTS=ON `
+            "-DESIA_TEST_WARP_DLL:FILEPATH=$env:ESIA_TEST_WARP_DLL" `
             -DESIA_BACKEND_D3D9=ON -DESIA_BACKEND_D3D10=ON -DESIA_BACKEND_D3D11=ON -DESIA_BACKEND_D3D12=ON `
             -DESIA_BACKEND_OPENGL=ON -DESIA_BACKEND_VULKAN=ON -DESIA_BACKEND_METAL=ON `
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
@@ -248,15 +270,13 @@ jobs:
           elseif (Test-Path "$env:VULKAN_SDK/Bin/vulkaninfoSDK.exe") { & "$env:VULKAN_SDK/Bin/vulkaninfoSDK.exe" --summary *>&1 | Tee-Object -Append logs/drivers.txt }
           exit 0
 
-      # the verdict is the Report step's: it reads every result from the JUnit file, knows the WARP-only failures
-      # and fails the job for anything else
+      # CTest failures fail the job. The report also enforces coverage for every required test.
       - name: Test
         run: |
           $exclude = (($env:NOT_RUN_D3D9, $env:NOT_RUN_VULKAN) | ForEach-Object { '^(' + $_.Split(':')[0] + ')$' }) -join '|'
           ctest --preset ${{ matrix.test }} --parallel 2 --timeout 1200 -E $exclude `
             --output-junit ctest-junit.xml --test-output-size-passed 65536 --test-output-size-failed 262144
-          "ctest exit code: $LASTEXITCODE"
-          exit 0
+          exit $LASTEXITCODE
 
       # what the summary cannot show: one process per Direct3D 9 scene (a crash names its scene), the adapter as
       # dxdiag sees it, and the images of failed scenes as base64 in the log (the artifact has the same files)
@@ -305,10 +325,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: >
           python .github/scripts/ctest_report.py build/${{ matrix.preset }}/ctest-junit.xml --title ${{ matrix.preset }}
-          --require 'esia_conformance_(null|d3d10|d3d11|d3d12|opengl|gles)(_frames)?'
-          --require 'esia_rhi_d3d(9|10|11|12|_shader|_device)_tests' --require 'esia_rhi_opengl_tests'
-          --require 'esia_text_ft_tests'
-          --known-failure "$env:KNOWN_WARP" --known-failure "$env:KNOWN_WARP_PATHS"
+          --suite windows --require esia_rhi_metal_tests
           --not-run "$env:NOT_RUN_D3D9" --not-run "$env:NOT_RUN_VULKAN"
 
       - name: Upload conformance images and logs

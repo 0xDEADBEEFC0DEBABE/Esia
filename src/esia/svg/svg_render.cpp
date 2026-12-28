@@ -185,6 +185,7 @@ namespace esia::svg::detail
             bool empty = true;
             float opacity = 1.0f;
             int clip = -1;
+            int viewport = -1;
         };
 
         void Union(int& t, int& b, int& l, int& r, bool& empty, int t2, int b2, int l2, int r2)
@@ -297,15 +298,34 @@ namespace esia::svg::detail
             }
         }
 
+        // The contours already intersect the viewport. Blend paints relative to the part of each
+        // pixel inside it, then apply the viewport coverage once when its layer is composited.
+        float Within(float coverage, float viewport)
+        {
+            return viewport > 0.0f ? std::min(1.0f, coverage / viewport) : 0.0f;
+        }
+
         // the paint over the row's spans, in pixels lo .. hi (the ones the image holds)
-        void Composite(Px* row, const std::vector<Cells::Span>& spans, const float* cov, const PaintJob& p, int y, const float* clip, Px* scratch, int lo,
-                       int hi)
+        void Composite(Px* row, const std::vector<Cells::Span>& spans, const float* cov, const PaintJob& p, int y, const float* clip,
+                       const float* viewport, Px* scratch, int lo, int hi)
         {
             for (const Cells::Span& s : spans)
             {
                 const int x0 = std::max(s.x0, lo), x1 = std::min(s.x1, hi);
                 if (x0 >= x1)
                     continue;
+                if (viewport && s.value < 1.0f)
+                {
+                    const bool solid = p.kind == PaintJob::Kind::Solid;
+                    if (!solid)
+                        Shade(p.grad, y, s.x0, x0, x1, scratch);
+                    for (int x = x0; x < x1; ++x)
+                    {
+                        const float k = Within(s.value >= 0.0f ? s.value : cov[x], viewport[x]);
+                        Blend(row[x], solid ? p.solid : scratch[x], k * (clip ? clip[x] : 1.0f));
+                    }
+                    continue;
+                }
                 if (p.kind == PaintJob::Kind::Solid)
                 {
                     const Px c = p.solid;
@@ -407,10 +427,12 @@ namespace esia::svg::detail
         private:
             PaintJob PreparePaint(const Paint& p, float opacity, const Shape& sh) const;
             void Prepare(std::uint32_t shape);
-            void CutToViewport(Contours& c);
+            void CutToViewports(Contours& c, int index);
+            void CutToViewport(Contours& c, const Rect& box, std::uint32_t sides);
+            int PrepareViewport(int index);
             ClipJob& PrepareClip(int index);
             const float* ClipRow(int index, int y);
-            void DrawShape(ShapeJob& job, Px* row, int y);
+            void DrawShape(ShapeJob& job, Px* row, int y, const float* viewport);
             void PassRow(int y, const std::vector<LayerJob>& layers);
             void PassClip(int index, int y);
 
@@ -434,9 +456,42 @@ namespace esia::svg::detail
             std::vector<Px> scratch_;
         };
 
-        // `c` (pixels) within the viewport's sides inside the image: contours inside them as they are, those beyond one
-        // left out, the rest cut at them
-        void Renderer::CutToViewport(Contours& c)
+        // Clip geometry before the sweep. Multiplying two independently antialiased masks would
+        // halve a shared half-pixel edge again, and can leave ink even when the shapes don't touch.
+        void Renderer::CutToViewports(Contours& c, int index)
+        {
+            while (index >= 0 && !c.pts.empty())
+            {
+                const ViewportClip& clip = t_.viewports[(std::size_t)index];
+                index = clip.parent;
+                const Affine m = view_ * clip.transform;
+                if (m.b == 0.0f && m.c == 0.0f)
+                {
+                    const float x = m.e + m.a, y = m.f + m.d;
+                    CutToViewport(c, Rect(std::min(x, m.e), std::min(y, m.f), std::max(x, m.e), std::max(y, m.f)), 15u);
+                }
+                else
+                {
+                    // Rotate or shear into the viewport's unit square for the four axis-aligned cuts.
+                    Affine inv;
+                    if (!m.Invert(inv))
+                    {
+                        c.Clear();
+                        return;
+                    }
+                    for (Vec2& p : c.pts)
+                        p = inv.Apply(p);
+                    CutToViewport(c, Rect(0, 0, 1, 1), 15u);
+                    for (Vec2& p : c.pts)
+                        p = m.Apply(p);
+                }
+            }
+            if (sides_ && !c.pts.empty())
+                CutToViewport(c, box_, sides_);
+        }
+
+        // Keep contours inside the requested sides, discard those outside, and cut the rest.
+        void Renderer::CutToViewport(Contours& c, const Rect& box, std::uint32_t sides)
         {
             clipped_.Clear();
             const std::size_t count = c.starts.size();
@@ -449,11 +504,11 @@ namespace esia::svg::detail
                     const Vec2 p = c.pts[i];
                     x0 = std::min(x0, p.x), y0 = std::min(y0, p.y), x1 = std::max(x1, p.x), y1 = std::max(y1, p.y);
                 }
-                if (((sides_ & 1) && x1 <= box_.min.x) || ((sides_ & 2) && x0 >= box_.max.x) || ((sides_ & 4) && y1 <= box_.min.y) ||
-                    ((sides_ & 8) && y0 >= box_.max.y))
+                if (((sides & 1) && x1 <= box.min.x) || ((sides & 2) && x0 >= box.max.x) || ((sides & 4) && y1 <= box.min.y) ||
+                    ((sides & 8) && y0 >= box.max.y))
                     continue;
-                const bool within = (!(sides_ & 1) || x0 >= box_.min.x) && (!(sides_ & 2) || x1 <= box_.max.x) &&
-                                    (!(sides_ & 4) || y0 >= box_.min.y) && (!(sides_ & 8) || y1 <= box_.max.y);
+                const bool within = (!(sides & 1) || x0 >= box.min.x) && (!(sides & 2) || x1 <= box.max.x) &&
+                                    (!(sides & 4) || y0 >= box.min.y) && (!(sides & 8) || y1 <= box.max.y);
                 if (within)
                 {
                     clipped_.Begin(c.groups[k]);
@@ -466,9 +521,9 @@ namespace esia::svg::detail
                     std::uint32_t side;
                     int axis;
                     float v, keep;
-                } cuts[4] = {{1u, 0, box_.min.x, 1.0f}, {2u, 0, box_.max.x, -1.0f}, {4u, 1, box_.min.y, 1.0f}, {8u, 1, box_.max.y, -1.0f}};
+                } cuts[4] = {{1u, 0, box.min.x, 1.0f}, {2u, 0, box.max.x, -1.0f}, {4u, 1, box.min.y, 1.0f}, {8u, 1, box.max.y, -1.0f}};
                 for (const auto& cut : cuts)
-                    if ((sides_ & cut.side) && sideA_.size() >= 3)
+                    if ((sides & cut.side) && sideA_.size() >= 3)
                     {
                         ClipSide(sideA_, cut.axis, cut.v, cut.keep, sideB_);
                         sideA_.swap(sideB_);
@@ -570,6 +625,24 @@ namespace esia::svg::detail
             return job;
         }
 
+        // Multiple paints share a viewport edge. Sweep its intersection with every enclosing
+        // viewport in the same coordinates and with the same precision as the painted contours.
+        int Renderer::PrepareViewport(int index)
+        {
+            const ViewportClip& clip = t_.viewports[(std::size_t)index];
+            const Affine m = view_ * clip.transform;
+            contours_.Clear();
+            contours_.Begin(0);
+            contours_.pts = {m.Apply({0, 0}), m.Apply({1, 0}), m.Apply({1, 1}), m.Apply({0, 1})};
+            CutToViewports(contours_, clip.parent);
+            const int result = (int)clips_.size();
+            ClipJob& c = clips_.emplace_back();
+            const std::uint8_t nz = 0;
+            c.sweep.Build(contours_, &nz, 1, w_, h_);
+            c.row.resize((std::size_t)w_);
+            return result;
+        }
+
         ClipJob& Renderer::PrepareClip(int index)
         {
             ClipJob& c = clips_[(std::size_t)index];
@@ -645,8 +718,7 @@ namespace esia::svg::detail
             {
                 contours_.Clear();
                 FlattenFill(path, m, kTolerance, 0, contours_);
-                if (sides_)
-                    CutToViewport(contours_);
+                CutToViewports(contours_, sh.viewport);
                 const std::uint8_t eo = sh.evenOdd ? 1 : 0;
                 job.fill.Build(contours_, &eo, 1, w_, h_);
                 job.hasFill = !job.fill.Empty();
@@ -657,8 +729,7 @@ namespace esia::svg::detail
             {
                 contours_.Clear();
                 StrokeOutline(path, t_.strokes[(std::size_t)sh.strokeStyle], m, kTolerance, 0, contours_);
-                if (sides_)
-                    CutToViewport(contours_);
+                CutToViewports(contours_, sh.viewport);
                 const std::uint8_t nz = 0;
                 job.stroke.Build(contours_, &nz, 1, w_, h_);
                 job.hasStroke = !job.stroke.Empty();
@@ -681,7 +752,7 @@ namespace esia::svg::detail
             }
         }
 
-        void Renderer::DrawShape(ShapeJob& job, Px* row, int y)
+        void Renderer::DrawShape(ShapeJob& job, Px* row, int y, const float* viewport)
         {
             const float* clip = job.clip >= 0 ? ClipRow(job.clip, y) : nullptr;
             for (int pass = 0; pass < 2; ++pass)
@@ -694,7 +765,7 @@ namespace esia::svg::detail
                 sweep.Row(y, cells_);
                 cells_.Resolve(spans_, cov_.data(), job.crisp);
                 if (!spans_.empty())
-                    Composite(row, spans_, cov_.data(), stroke ? job.strokePaint : job.fillPaint, y, clip, scratch_.data(), colLo_, colHi_);
+                    Composite(row, spans_, cov_.data(), stroke ? job.strokePaint : job.fillPaint, y, clip, viewport, scratch_.data(), colLo_, colHi_);
             }
         }
 
@@ -726,6 +797,8 @@ namespace esia::svg::detail
                         i = op.match;   // past its End
                         continue;
                     }
+                    if (l.viewport >= 0)
+                        PassClip(l.viewport, y);
                     ++depth;
                 }
                 else if (depth > 0)
@@ -807,6 +880,8 @@ namespace esia::svg::detail
                     const Layer& src = t_.layers[op.index];
                     l.opacity = src.opacity;
                     l.left = l.zl, l.right = l.zr;
+                    if (!l.empty && src.viewport >= 0)
+                        l.viewport = PrepareViewport(src.viewport);
                     if (!l.empty && src.clip >= 0 && (std::size_t)src.clip < t_.clips.size())
                     {
                         const ClipJob& c = PrepareClip(src.clip);
@@ -835,6 +910,7 @@ namespace esia::svg::detail
             for (int y = first; y < top; ++y)
                 PassRow(y, layers);
             std::vector<std::vector<Px>> rows((std::size_t)maxDepth + 1, std::vector<Px>((std::size_t)w_ + 1, Px{0.0f, 0.0f, 0.0f, 0.0f}));
+            std::vector<const float*> viewports(rows.size(), nullptr);
             std::vector<std::uint8_t> full((std::size_t)oh, 0);   // rows inked across all the drawing's columns
             for (int y = top; y < bottom; ++y)
             {
@@ -847,7 +923,7 @@ namespace esia::svg::detail
                     {
                         ShapeJob& job = shapes_[op.index];
                         if ((job.hasFill || job.hasStroke) && y >= job.top && y < job.bottom)
-                            DrawShape(job, rows[depth].data(), y);
+                            DrawShape(job, rows[depth].data(), y, viewports[depth]);
                     }
                     else if (op.kind == OpKind::Begin)
                     {
@@ -858,6 +934,7 @@ namespace esia::svg::detail
                             continue;
                         }
                         ++depth;
+                        viewports[depth] = l.viewport >= 0 ? ClipRow(l.viewport, y) : viewports[depth - 1];
                         const int z0 = std::max(l.zl, colLo_), z1 = std::min(l.zr, colHi_);
                         if (z0 < z1)
                             std::fill(rows[depth].begin() + z0, rows[depth].begin() + z1, Px{0.0f, 0.0f, 0.0f, 0.0f});
@@ -870,7 +947,13 @@ namespace esia::svg::detail
                         Px* dst = rows[depth - 1].data();
                         for (int x = std::max(l.left, colLo_), x1 = std::min(l.right, colHi_); x < x1; ++x)
                         {
-                            const float k = l.opacity * (clip ? clip[x] : 1.0f);
+                            float k = l.opacity * (clip ? clip[x] : 1.0f);
+                            if (l.viewport >= 0)
+                            {
+                                const float v = viewports[depth][x];
+                                const float* parent = viewports[depth - 1];
+                                k *= parent ? Within(v, parent[x]) : v;
+                            }
                             if (k > 0.0f && src[x].a > 0.0f)
                                 Blend(dst[x], src[x], k);
                         }

@@ -349,6 +349,8 @@ namespace esia
         void Emit(const fx::Instance& inst, EffectId effect = 0, TextureId texture = 0);
 
     private:
+        friend class DrawQueue;   // refresh a released thread's text worker without discarding the open stacks
+
         // `radius` >= 0: every corner's instead of the style's; `smoothing` >= 0: instead of the style's (capsules and
         // circles without a copy of the style)
         void EmitShape(fx::ShapeKind kind, const esia::Rect& bounds, const Style& s, const float* extra, float radius = -1.0f,

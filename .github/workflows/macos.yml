@@ -85,7 +85,7 @@ jobs:
         # OpenGL / GLES skip on macOS (the backend's headless devices are EGL and WGL; macOS has neither)
         run: >
           python3 .github/scripts/ctest_report.py build/macos-clang/ctest-junit.xml --title macos-clang${{ matrix.deployment }}
-          --require 'esia_conformance_(null|metal|metal_frames)' --require 'esia_rhi_metal_(tests|msl_compile)'
+          --suite macos
 
       - name: Upload conformance images and logs
         if: ${{ !cancelled() }}

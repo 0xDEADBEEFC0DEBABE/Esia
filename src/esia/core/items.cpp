@@ -45,36 +45,6 @@ namespace esia
     Id Context::GetId(std::int64_t value) const { return HashInt(value, IdSeed()); }
 
     // ------------------------------------------------------------------ items
-    void Context::ScrollOffsets(const Window& w, const std::vector<Window::ChildRecord>& records, int index, Vec2& total, Vec2& own) const
-    {
-        // the scroll offsets that move content in child record `index`: its scroll areas out to the window, stopping at
-        // a floating region (it floats over its parents' content, their scroll does not move it)
-        total = Vec2(0, 0);
-        bool haveOwn = false;
-        for (int i = index; i >= 0 && (std::size_t)i < records.size(); i = records[(std::size_t)i].parent)
-        {
-            const Window::ChildRecord& c = records[(std::size_t)i];
-            if (c.flags & (ChildFlags_ScrollX | ChildFlags_ScrollY))
-            {
-                const auto it = w.childStates_.find(c.id);
-                const Vec2 v = it != w.childStates_.end() ? it->second.scroll.scroll : Vec2(0, 0);
-                total += v;
-                if (!haveOwn)
-                    own = v;
-                haveOwn = true;
-            }
-            if (c.flags & ChildFlags_Floating)
-            {
-                if (!haveOwn)
-                    own = Vec2(0, 0);
-                return;
-            }
-        }
-        total += w.scroll_.scroll;
-        if (!haveOwn)
-            own = w.scroll_.scroll;
-    }
-
     void Context::RecordHit(Window& w, Id id, const Rect& bb, std::uint32_t itemFlags, bool fixed)
     {
         // what the next frame's hit test sees: the item inside the clip, on its layer (floating children above
@@ -90,10 +60,12 @@ namespace esia
         h.layer = w.floating_ * 2 + ((itemFlags & ItemFlags_Background) ? 0 : 1);
         h.child = w.childStack_.empty() ? -1 : w.childStack_.back();
         h.fixed = fixed;
+        h.inheritClip = false;
         h.item = itemSerial_;
         if (h.child >= 0)
         {
             const Window::ChildRecord& c = w.children_[(std::size_t)h.child];   // its region's offsets (BeginChild)
+            h.inheritClip = clip == c.ContentClip();
             h.total = c.total;
             h.own = c.own;
         }
@@ -115,6 +87,8 @@ namespace esia
         Window* w = CurrentWindow();
         ESIA_ASSERT(w);
         ++itemSerial_;
+        if (lastItem_.id != 0)
+            priorItems_.push_back(lastItem_);
         lastItem_.id = id;
         lastItem_.rect = bb;
         lastItem_.flags = itemFlags;
@@ -138,24 +112,48 @@ namespace esia
                     activeAlive_ = true;
             }
             if (id == focusId_)
-                focusAlive_ = true;
+            {
+                if (disabled)
+                    SetKeyboardFocusId(0);
+                else
+                    focusAlive_ = true;
+            }
             if ((itemFlags & ItemFlags_Focusable) && !disabled)
                 focusOrder_.push_back(id);
             // a disabled item claims the hover even when its widget asks nothing more
             if (disabled)
                 RecordHit(*w, id, bb, itemFlags);
         }
-        lastItem_.visible = bb.Overlaps(w->drawList_.ClipRect());
+        lastItem_.visible = !bb.Intersect(w->drawList_.ClipRect()).Empty();
         return lastItem_.visible;
+    }
+
+    Context::LastItem* Context::SubmittedItem(Id id)
+    {
+        if (id == 0)
+            return nullptr;
+        if (id == lastItem_.id)
+            return &lastItem_;
+        // A widget can register more than one part before asking about the first one's behavior.
+        for (auto it = priorItems_.rbegin(); it != priorItems_.rend(); ++it)
+            if (it->id == id)
+                return &*it;
+        return nullptr;
     }
 
     bool Context::ItemHoverable(Id id, const Rect& bb, std::uint32_t itemFlags)
     {
+        LastItem* item = SubmittedItem(id);
+        return HoverItem(id, bb, itemFlags | (item ? item->flags : 0u), item);
+    }
+
+    bool Context::HoverItem(Id id, const Rect& bb, std::uint32_t itemFlags, LastItem* item)
+    {
         Window* w = CurrentWindow();
         if (!w || id == 0)
             return false;
-        if (id == lastItem_.id)
-            itemFlags |= lastItem_.flags;
+        if (item && (item->flags & ItemFlags_Disabled))
+            return false;   // ItemAdd already recorded the disabled item's hit
         RecordHit(*w, id, bb, itemFlags);
         if (hoveredWindow_ != w || !input_.MouseValid() || PressBlocked())
             return false;
@@ -181,27 +179,30 @@ namespace esia
         if (!claimed || (itemFlags & ItemFlags_Disabled))
             return false;
         hoveredId_ = id;
-        if (id == lastItem_.id)
-            lastItem_.hovered = true;
+        if (item)
+            item->hovered = true;
         return true;
     }
 
     ButtonResult Context::ButtonBehavior(Id id, const Rect& bb, std::uint32_t flags, std::uint32_t itemFlags)
     {
         ButtonResult r;
-        if (id == lastItem_.id)
-            itemFlags |= lastItem_.flags;
+        LastItem* item = SubmittedItem(id);
+        if (item)
+            itemFlags |= item->flags;
         if (itemFlags & ItemFlags_Disabled)
         {
             // claims the hover (ItemHoverable records it), never hovers or activates
             if (id != 0 && activeId_ == id)
                 ClearActiveId();
-            ItemHoverable(id, bb, itemFlags);
+            if (id != 0 && focusId_ == id)
+                SetKeyboardFocusId(0);
+            HoverItem(id, bb, itemFlags, item);
             return r;
         }
         const std::uint32_t buttons = (flags & (ButtonFlags_MouseLeft | ButtonFlags_MouseRight | ButtonFlags_MouseMiddle)) ? flags : (flags | ButtonFlags_MouseLeft);
         const bool repeat = (flags & ButtonFlags_Repeat) != 0;
-        r.hovered = ItemHoverable(id, bb, itemFlags);
+        r.hovered = HoverItem(id, bb, itemFlags, item);
 
         bool clickedNow = false;
         if (r.hovered)
@@ -296,26 +297,25 @@ namespace esia
                 ClearActiveId();
             }
         }
-        if (id != 0 && id == lastItem_.id)
-        {
-            lastItem_.hovered = r.hovered;
-            lastItem_.pressed = r.pressed;
-        }
+        if (item && r.pressed)
+            item->pressed = true;
         return r;
     }
 
-    ItemStatus Context::LastItemStatus() const
+    ItemStatus Context::StatusOf(const LastItem& item) const
     {
         ItemStatus s;
-        s.hovered = lastItem_.hovered;
-        s.active = lastItem_.id != 0 && activeId_ == lastItem_.id;
-        s.focused = lastItem_.id != 0 && focusId_ == lastItem_.id;
-        s.disabled = (lastItem_.flags & ItemFlags_Disabled) != 0;
-        s.pressed = lastItem_.pressed;
-        s.visible = lastItem_.visible;
-        s.rect = lastItem_.rect;
+        s.hovered = item.hovered;
+        s.active = item.id != 0 && activeId_ == item.id;
+        s.focused = item.id != 0 && focusId_ == item.id;
+        s.disabled = (item.flags & ItemFlags_Disabled) != 0;
+        s.pressed = item.pressed;
+        s.visible = item.visible;
+        s.rect = item.rect;
         return s;
     }
+
+    ItemStatus Context::LastItemStatus() const { return StatusOf(lastItem_); }
 
     ItemStatus Context::ItemStatusOf(Id id) const
     {
@@ -324,6 +324,10 @@ namespace esia
         ItemStatus s;
         if (id == 0)
             return s;
+        // ItemAdd includes passive and clipped items. Hit records only describe interactive areas.
+        for (auto it = priorItems_.rbegin(); it != priorItems_.rend(); ++it)
+            if (it->id == id)
+                return StatusOf(*it);
         s.hovered = hoveredId_ == id;
         s.active = activeId_ == id;
         s.focused = focusId_ == id;
@@ -334,7 +338,7 @@ namespace esia
                 const auto it = std::find_if(list->rbegin(), list->rend(), [id](const Window::HitRecord& h) { return h.id == id; });
                 if (it != list->rend())
                 {
-                    s.rect = it->rect.Intersect(it->clip);
+                    s.rect = it->rect;
                     s.disabled = (it->flags & ItemFlags_Disabled) != 0;
                     s.visible = list == &w->hits_;
                     break;
@@ -374,9 +378,7 @@ namespace esia
     }
 
     // ------------------------------------------------------------------ keys
-    // Ownership never depends on the order widgets are submitted in: a claim is refused when another id claimed the
-    // key earlier this frame, or owned it last frame (it keeps it while it renews the claim; a newcomer gets it the
-    // frame after the old owner stops). So two claimants never both see a key.
+    // Within each kind of claim, the previous owner has the first chance to renew it.
     void Context::ClaimKey(Key key, Id owner)
     {
         if ((std::size_t)key >= keyOwner_.size() || owner == 0)
@@ -398,12 +400,13 @@ namespace esia
 
     Id Context::KeyOwner(Key key) const
     {
-        // The keyboard's owner (the editor that edits) outranks per-key claims: a dialog's Enter does not take the
-        // Enter of the multiline field inside it. This frame's claims, then last frame's (they still hold for the
-        // widgets submitted before their owner renews them).
+        // A keyboard claim outranks an individual key claim until a claimant sees that key. A later
+        // claim cannot take back an action a widget already performed.
         if ((std::size_t)key >= keyOwner_.size())
             return 0;
         const std::size_t k = (std::size_t)key;
+        if (keyDelivered_[k] != 0)
+            return keyDelivered_[k];
         if (keyboardOwner_ != 0)
             return keyboardOwner_;
         if (keyboardOwnerPrev_ != 0)
@@ -413,20 +416,25 @@ namespace esia
         return keyOwnerPrev_[k];
     }
 
-    bool Context::KeyPressed(Key key, Id asker, bool repeat) const
+    bool Context::RouteKey(Key key, Id asker) const
     {
         const Id owner = KeyOwner(key);
-        if (owner != 0 && owner != asker)
+        if (owner == 0)
+            return true;   // unclaimed keys remain observable by every widget
+        if (owner != asker)
             return false;
-        return input_.KeyPressed(key, repeat);
+        keyDelivered_[(std::size_t)key] = owner;
+        return true;
+    }
+
+    bool Context::KeyPressed(Key key, Id asker, bool repeat) const
+    {
+        return input_.KeyPressed(key, repeat) && RouteKey(key, asker);
     }
 
     bool Context::KeyDown(Key key, Id asker) const
     {
-        const Id owner = KeyOwner(key);
-        if (owner != 0 && owner != asker)
-            return false;
-        return input_.KeyDown(key);
+        return input_.KeyDown(key) && RouteKey(key, asker);
     }
 
     void Context::UpdateTabNavigation()
@@ -434,7 +442,9 @@ namespace esia
         // after the widgets: an editor that keeps Tab claimed it, and this frame's focusable items are all known
         if (!input_.KeyPressed(Key::Tab) || KeyOwner(Key::Tab) != 0 || focusOrder_.empty() || activeId_ != 0)
             return;
-        const bool back = (input_.Mods() & Mod_Shift) != 0;
+        // Take Shift at the press, even if released later in the same frame. Repeats follow live modifiers.
+        const auto mods = input_.KeyPressed(Key::Tab, false) ? input_.KeyMods(Key::Tab) : input_.Mods();
+        const bool back = (mods & Mod_Shift) != 0;
         const auto it = std::find(focusOrder_.begin(), focusOrder_.end(), focusId_);
         const int n = (int)focusOrder_.size();
         int i = it == focusOrder_.end() ? (back ? n - 1 : 0) : (int)(it - focusOrder_.begin()) + (back ? -1 : 1);

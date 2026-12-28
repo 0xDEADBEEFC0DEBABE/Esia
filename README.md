@@ -107,6 +107,8 @@ The commands and what to install are in each system's section: [Windows](#window
   Chinese text, a grid of controls (regular and flat), ten thousand shapes, twenty glass panels - through a headless
   device of any backend and prints each frame's build, submit and GPU time (median and 99th percentile) and what it
   uploads: `esia_bench --backend d3d11 --scene all`. Compare builds by alternating their runs on one machine.
+  For text replay alone, `esia_bench --backend null --scene text-replay` times `CanReplayDraws` with 250 to 2,000
+  stationary labels and reports median and 99th-percentile CPU time in microseconds.
 
 ## Using it in your project
 
@@ -345,6 +347,9 @@ signed with a debug key by `tools/android/package.py`. Without the SDK's build-t
 
 ## Changing the shaders
 
+For local edits, `-DESIA_SHADERS_REGENERATE=ON` generates the library in the build tree and embeds it in
+the same build. It leaves the checked-in library alone. Use the generator below to update the repository.
+
 `src/esia/shaders/generated` (SPIR-V, GLSL, ESSL, MSL) is generated from the HLSL in `src/esia/shaders` by
 `tools/shaders/build_shaders.py`, with the glslang and SPIRV-Cross of Ubuntu 24.04 (CI checks the files byte for byte).
 Without those packages, push the shader change to a branch named `shaders/<anything>`: the `Shaders` workflow
@@ -384,6 +389,10 @@ Known issues (no device-loss handling yet; sRGB targets blend in linear light) a
 [REWRITE_STATUS.md](docs/REWRITE_STATUS.md), section 6.
 
 ## Third-party
+
+The text system uses Unicode 16.0.0 character properties for grapheme boundaries. See the
+[Unicode data license](src/esia/text/ft/unicode/LICENSE.txt) and the
+[table generator](tools/unicode/build_grapheme_data.py). The table is included in the source tree.
 
 The text tests use DroidSans (Apache License 2.0), Karla and a subset of Noto Sans SC (SIL Open Font License 1.1) in
 `tests/fonts` ([its README](tests/fonts/README.md)). With `ESIA_TEXT_FREETYPE` on (the default), FreeType (FreeType
