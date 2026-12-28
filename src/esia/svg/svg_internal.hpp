@@ -132,6 +132,7 @@ namespace esia::svg::detail
     {
         float opacity = 1.0f;
         std::int32_t clip = -1;
+        std::int32_t viewport = -1;
     };
 
     enum class OpKind : std::uint8_t { Shape, Begin, End };

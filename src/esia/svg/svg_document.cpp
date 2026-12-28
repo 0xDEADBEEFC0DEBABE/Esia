@@ -1115,7 +1115,7 @@ namespace esia::svg::detail
             void Cascade(std::int32_t e, const Style& parent, const Viewport& vp, Style& s);
             const Style& TreeStyle(std::int32_t e, const Viewport& vp);
 
-            bool OpenGroup(const Style& s, Group& g);
+            bool OpenGroup(const Style& s, Group& g, bool viewport = false);
             void CloseGroup(Group& g, const Affine& ctm, const Viewport& vp);
             Rect OpsBounds(std::size_t from, const Affine& inv) const;
             bool Visible(const Shape& sh, bool stroke) const;
@@ -1262,14 +1262,14 @@ namespace esia::svg::detail
             return treeStyles_.emplace(key, std::move(s)).first->second;
         }
 
-        bool Builder::OpenGroup(const Style& s, Group& g)
+        bool Builder::OpenGroup(const Style& s, Group& g, bool viewport)
         {
             if (!(s.opacity > 0.0f))
                 return false;
             g.clipElement = s.clipPath.empty() ? -1 : ClipElement(s.clipPath);
             g.opacity = s.opacity;
             g.begin = t_.ops.size();
-            g.layered = s.opacity < 1.0f || g.clipElement >= 0;
+            g.layered = viewport || s.opacity < 1.0f || g.clipElement >= 0;
             if (g.layered)
             {
                 g.layer = (std::uint32_t)t_.layers.size();
@@ -1370,13 +1370,14 @@ namespace esia::svg::detail
         void Builder::ViewportNode(std::int32_t e, const Style& s, const Affine& origin, float w, float h)
         {
             Group group;
-            if (!(w > 0 && h > 0) || !OpenGroup(s, group))
+            if (!(w > 0 && h > 0) || !OpenGroup(s, group, s.clipOverflow))
                 return;
             const std::int32_t parent = viewport_;
             if (s.clipOverflow)
             {
                 viewport_ = (std::int32_t)t_.viewports.size();
                 t_.viewports.push_back({origin * Affine::Scale(w, h), parent});
+                t_.layers[group.layer].viewport = viewport_;
             }
             Rect vb;
             Viewport inner{w, h};

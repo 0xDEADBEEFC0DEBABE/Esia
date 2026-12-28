@@ -467,6 +467,25 @@ ESIA_TEST(SvgPaint, ViewportClipPrecedesViewBoxFitting)
     ESIA_CHECK(symbol.pixels == expected.pixels);
 }
 
+ESIA_TEST(SvgCoverage, NestedViewportAppliesSharedEdgeOnceForOverlappingPaints)
+{
+    const std::string root = "<svg width='32' height='20'>";
+    const std::string start = "<svg x='8.5' y='3.25' width='8' height='8'>";
+    const std::string red = "<rect x='-2' y='-2' width='12' height='12' fill='red'/>";
+    const std::string blue = "<rect x='-2' y='-2' width='12' height='12' fill='blue'/>";
+    const std::string end = "</svg></svg>";
+    const auto expected = Raster(root + "<rect x='8.5' y='3.25' width='8' height='8' fill='blue'/></svg>", 32, 20);
+    ESIA_CHECK(Raster(root + start + red + blue + end, 32, 20).pixels == expected.pixels);
+    const auto stroked = Raster(root + start + "<rect x='-1' y='-1' width='10' height='10' fill='red' stroke='blue' stroke-width='6'/>" + end, 32, 20);
+    ESIA_CHECK(Px(stroked, 8, 5)[0] == 0 && Px(stroked, 8, 5)[2] == 255 && Px(stroked, 8, 5)[3] == 128);
+    ESIA_CHECK(Raster(root + start + red + "<svg width='8' height='8'>" + red + blue + "</svg>" + end, 32, 20).pixels == expected.pixels);
+    const auto half = Raster(root + start + "<g opacity='.5'>" + red + blue + "</g>" + end, 32, 20);
+    ESIA_CHECK(half.pixels == Raster(root + start + "<g opacity='.5'>" + blue + "</g>" + end, 32, 20).pixels);
+    ESIA_CHECK(Px(half, 8, 5)[3] == 64);
+    const auto outside = Raster(root + start + blue + "<rect x='-3.2' width='3' height='8' fill='red'/>" + end, 32, 20);
+    ESIA_CHECK(outside.pixels == expected.pixels);
+}
+
 ESIA_TEST(SvgPaint, SymbolResourcesFollowEachUseViewport)
 {
     const std::string defs =
@@ -760,6 +779,11 @@ namespace
         "<rect x='9' y='0' width='30' height='24'/></clipPath></defs><rect width='40' height='30' fill='url(#l)'/>"
         "<g opacity='0.7' clip-path='url(#c)'><rect x='4' y='2' width='32' height='26' fill='url(#r)'/><circle cx='26' cy='12' r='7' "
         "fill='#c0f'/></g><path d='M0 30 L40 0' stroke='#ff0' stroke-width='3' clip-path='url(#d)'/></svg>";
+    // Multiple draws clipped to a transformed fractional viewport, including a gradient at its edges.
+    const char* const kPartSvg2 =
+        "<svg viewBox='0 0 40 30'><linearGradient id='l'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient>"
+        "<svg transform='rotate(10 20 15)' x='5.5' y='3.25' width='28' height='24'>"
+        "<rect width='28' height='24'/><rect x='-1' y='-1' width='30' height='26' fill='url(#l)'/></svg></svg>";
 }
 
 // The image of a part of a drawing - the viewport moved by the part's corner - has the pixels the image of all of it has
@@ -771,7 +795,7 @@ ESIA_TEST(SvgCoverage, PartsHaveTheWholeImagesPixels)
     const int W = 77, H = 58;
     const int parts[][4] = {{0, 0, 20, 15}, {13, 7, 50, 40}, {30, 21, 77, 58}, {-5, 40, 30, 70}, {60, -3, 90, 9}, {5, 5, 6, 6}, {-9, -9, -2, 70}};
     int checked = 0, differ = 0;
-    for (const char* svg : {kPartSvg0, kPartSvg1})
+    for (const char* svg : {kPartSvg0, kPartSvg1, kPartSvg2})
     {
         const Document doc = Document::Parse(svg);
         for (const bool mask : {false, true})
